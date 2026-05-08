@@ -1,0 +1,167 @@
+type http_request_result = 
+ record {
+   body: blob;
+   headers: vec http_header;
+   status: nat;
+ };
+type http_header = 
+ record {
+   name: text;
+   value: text;
+ };
+type Turn = 
+ variant {
+   player1;
+   player2;
+ };
+type TransformationOutput = 
+ record {
+   body: blob;
+   headers: vec http_header;
+   status: nat;
+ };
+type TransformationInput = 
+ record {
+   context: blob;
+   response: http_request_result;
+ };
+type SubscriptionStatus = 
+ variant {
+   active;
+   expired;
+   none;
+ };
+type StripeSessionStatus = 
+ variant {
+   completed: record {
+                response: text;
+                userPrincipal: opt text;
+              };
+   failed: record {error: text;};
+ };
+type ShoppingItem = 
+ record {
+   currency: text;
+   priceInCents: nat;
+   productDescription: text;
+   productName: text;
+   quantity: nat;
+ };
+type RoomStatus = 
+ variant {
+   active;
+   finished;
+   waiting;
+ };
+type PurchaseRecord = 
+ record {
+   amount: nat;
+   coinPackId: CoinPackId;
+   timestamp: int;
+   userId: principal;
+ };
+type PlayerStateView = 
+ record {
+   coins: nat;
+   playerId: text;
+   playerName: text;
+   position: nat;
+ };
+type LeaderboardEntry = 
+ record {
+   difficulty: text;
+   playerName: text;
+   score: nat;
+   timestamp: int;
+ };
+type GameStateView = 
+ record {
+   coinSquares: vec nat;
+   currentTurn: Turn;
+   player1: opt PlayerStateView;
+   player2: opt PlayerStateView;
+   roomId: text;
+   status: RoomStatus;
+   winner: opt text;
+ };
+type DailyResult = 
+ record {
+   coinsCollected: nat;
+   date: text;
+   moves: nat;
+   playerName: text;
+   submittedAt: int;
+ };
+type CoinPackId = 
+ variant {
+   large;
+   medium;
+   small;
+ };
+service : {
+  activateSubscription: (stripeSubscriptionId: text) ->
+   (variant {
+      err: text;
+      ok;
+    });
+  cancelSubscription: () -> (variant {
+                               err: text;
+                               ok;
+                             });
+  checkDailyAttempt: (playerName: text, date: text) -> (bool) query;
+  claimDailyCoins: () -> (variant {
+                            err: text;
+                            ok: nat;
+                          });
+  /// Creates a Stripe checkout session for one-time purchases.
+  createCheckoutSession: (items: vec ShoppingItem, successUrl: text,
+   cancelUrl: text) -> (text);
+  createRoom: (playerId: text, playerName: text) -> (text);
+  getAllTimeLeaderboard: () -> (vec LeaderboardEntry) query;
+  getDailyLeaderboard: (date: text) -> (vec DailyResult) query;
+  getGameState: (roomId: text) -> (opt GameStateView) query;
+  getPurchaseHistory: () -> (vec PurchaseRecord) query;
+  /// Retrieves the status of a Stripe checkout session.
+  getStripeSessionStatus: (sessionId: text) -> (StripeSessionStatus);
+  getSubscriptionExpiry: () -> (int) query;
+  getSubscriptionStatus: () -> (SubscriptionStatus) query;
+  getTodayLeaderboard: () -> (vec LeaderboardEntry) query;
+  /// Returns whether the Stripe integration has been configured with a secret key.
+  isStripeConfigured: () -> (bool) query;
+  joinMatchmaking: (playerId: text, playerName: text) ->
+   (variant {
+      matched: text;
+      waiting;
+    });
+  joinRoom: (roomId: text, playerId: text, playerName: text) ->
+   (variant {
+      alreadyActive;
+      full;
+      notFound;
+      ok: GameStateView;
+    });
+  pollMatchmaking: (playerId: text) -> (opt text) query;
+  purchaseCoinPack: (packId: CoinPackId, stripePaymentId: text) ->
+   (variant {
+      err: text;
+      ok;
+    });
+  /// Updates the Stripe secret key (admin only).
+  setStripeConfiguration: (secretKey: text) -> ();
+  submitDailyResult: (playerName: text, moves: nat, coinsCollected: nat,
+   date: text) -> (variant {
+                     alreadySubmitted;
+                     ok;
+                   });
+  submitMove: (roomId: text, playerId: text, diceRoll: nat) ->
+   (variant {
+      invalidRoll;
+      notActive;
+      notFound;
+      notYourTurn;
+      ok: GameStateView;
+    });
+  submitScore: (playerName: text, score: nat, difficulty: text) -> ();
+  /// HTTP outcall response transform (required by caffeineai-stripe).
+  transform: (input: TransformationInput) -> (TransformationOutput) query;
+}

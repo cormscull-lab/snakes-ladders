@@ -1,0 +1,4846 @@
+import {
+  awardRunCredits,
+  computeUnlocks,
+  loadSave,
+  writeSave,
+} from "../utils/save";
+import { ALL_PARTS, RARITY_COLORS, randomPartForBiome } from "./parts";
+import type {
+  ActivePowerUp,
+  Corridor,
+  DailyChallenge,
+  DamageNumber,
+  EnemyProjectile,
+  Entity,
+  EquippedPart,
+  FloatingPart,
+  GameState,
+  GravityWell,
+  JunkPile,
+  KillFeedEntry,
+  LaunchedPart,
+  LevelUpChoice,
+  Meteor,
+  Particle,
+  PickupFlash,
+  PowerUp,
+  Projectile,
+  Room,
+  Vec2,
+} from "./types";
+
+let idCounter = 0;
+let prevPlayerRoomId: string | null = null;
+const uid = () => String(++idCounter);
+
+const DRAG = 0.88;
+const BASE_SPEED = 0.3;
+const MAX_SPEED = 4.5;
+const BOOST_SPEED_ADD = 5;
+const BOOST_DRAIN = 1.5;
+const BOOST_REGEN = 0.25;
+const INNER_RING_RADIUS = 58;
+const OUTER_RING_RADIUS = 95;
+const ORBIT_SPRING = 0.06;
+const ORBIT_DAMPING = 0.82;
+const WORLD_SIZE = 6000;
+const MAX_PARTS = 8;
+
+// Sprint 26: Rival emote phrase pools
+const RIVAL_CELEBRATE: Record<string, string[]> = {
+  magnetic: ["MAGNETIZED!", "MINE!", "⚡ SLURP"],
+  zippy: ["ZOOM!", "GOT IT!", "✨ MINE"],
+  tanky: ["UGH MINE", "CARL GETS", "💪 YOINK"],
+  teleporter: ["BLINK GRAB", "DID U SEE?", "✨ YOINK"],
+  smallhunter: ["TINY WIN!", "SMOL GETS", "🌟 MINE!"],
+  aggressive: ["GORF TAKES", "MINE NOW", "😤 GOT IT"],
+  jammer: ["⚡ ZAPPED IT", "STATIC WINS", "⚡ GRABBED"],
+};
+const RIVAL_FEAR: Record<string, string[]> = {
+  magnetic: ["OH NO...", "SYSTEMS FAILING", "😨"],
+  zippy: ["TOO FAST?!", "GOTTA FLEE", "😱 NOPE"],
+  tanky: ["CARL... HURT?", "RETREAT!", "😤 OW"],
+  teleporter: ["ERROR: LOW HP", "ABORT!", "⚠️ FLEE"],
+  smallhunter: ["TOO SMOL...", "HELP??", "😢 RUN!"],
+  aggressive: ["GORF... WEAK?", "TACTICAL RETREAT", "😠 NOT DONE"],
+  jammer: ["SIGNAL WEAK...", "NEED RECHARGE", "⚡ DANGER"],
+};
+const RIVAL_TAUNT: Record<string, string[]> = {
+  magnetic: ["COME GET SOME", "FULLY CHARGED", "⚡⚡⚡"],
+  zippy: ["CAN'T CATCH ME", "SPEED RUN", "💨 BYE"],
+  tanky: ["COME HERE", "CARL SMASH", "💥 FIGHT ME"],
+  teleporter: ["FIND ME", "CAN'T TOUCH", "👾 LOL"],
+  smallhunter: ["SMOL IS STRONG", "DON'T SLEEP", "💪 SMOL BEAN"],
+  aggressive: ["FIGHT ME", "GORF IS ANGRY", "😤 COME ON"],
+  jammer: ["I'LL JAM YOU", "⚡ JAMMER UP", "SCRAMBLING..."],
+};
+const RIVAL_VICTORY: Record<string, string[]> = {
+  magnetic: ["ABSORBED!", "GG EZ", "ZAPPED!"],
+  zippy: ["ZIPPY WINS!", "TOO SLOW", "SPEEDRUN!"],
+  tanky: ["CARL WINS", "SMASHED IT", "💪 EASY"],
+  teleporter: ["404: REKT", "DELETED", "💀 GG"],
+  smallhunter: ["SMOL WINS!", "SIZE CHECK", "🏆 GG"],
+  aggressive: ["REKT", "GORF DOMINATES", "💥 DESTROYED"],
+  jammer: ["SIGNAL LOST", "⚡ ELIMINATED", "JAMMED GG"],
+};
+function rivalPhrase(
+  map: Record<string, string[]>,
+  personality: string,
+): string {
+  const pool = map[personality] || ["!"];
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+const MAX_ENEMIES = 20;
+const FLOAT_PARTS_COUNT = 60;
+const ADMIRAL_SPAWN_INTERVAL = 5400;
+
+// Room layout constants
+const ROOM_COLS = 4;
+const ROOM_ROWS = 3;
+const ROOM_W = 1350;
+const ROOM_H = 1500;
+const ROOM_MARGIN_X = 200;
+const ROOM_MARGIN_Y = 200;
+const CORRIDOR_HALF = 75; // half of 150px corridor width
+
+function getRoomRect(col: number, row: number) {
+  return {
+    x: ROOM_MARGIN_X + col * ROOM_W,
+    y: ROOM_MARGIN_Y + row * ROOM_H,
+    w: ROOM_W,
+    h: ROOM_H,
+  };
+}
+
+function getBiomeForCell(
+  col: number,
+  row: number,
+): "junk_belt" | "nebula" | "event_horizon" | "dead_ship" | "crystal_field" {
+  if (col === 3 && row === 2) return "dead_ship";
+  if ((col === 1 || col === 2) && row === 1) return "junk_belt";
+  if ((col === 1 && row === 0) || (col === 2 && row === 2))
+    return "crystal_field";
+  if (
+    (col === 0 && row === 0) ||
+    (col === 3 && row === 0) ||
+    (col === 0 && row === 2) ||
+    (col === 3 && row === 1)
+  )
+    return "event_horizon";
+  return "nebula";
+}
+
+const BIOME_ENEMY_TYPES: Record<string, string[]> = {
+  junk_belt: ["gerald7", "swarm"],
+  nebula: ["gerald7", "confused_probe", "bigrock_steve", "leech"],
+  event_horizon: ["confused_probe", "glitch"],
+  dead_ship: ["glitch", "swarm", "leech"],
+  crystal_field: ["spiker", "confused_probe"],
+};
+
+function generateMap(): { rooms: Room[]; corridors: Corridor[] } {
+  const rooms: Room[] = [];
+  const corridors: Corridor[] = [];
+
+  for (let row = 0; row < ROOM_ROWS; row++) {
+    for (let col = 0; col < ROOM_COLS; col++) {
+      const rect = getRoomRect(col, row);
+      const biome = getBiomeForCell(col, row);
+      const isBossRoom = col === 3 && row === 2;
+      rooms.push({
+        id: `room_${col}_${row}`,
+        col,
+        row,
+        biome,
+        rect,
+        corridorIds: [],
+        enemyTypes: BIOME_ENEMY_TYPES[biome] || [],
+        isBossRoom,
+      });
+    }
+  }
+
+  // Horizontal corridors (left-right connections)
+  for (let row = 0; row < ROOM_ROWS; row++) {
+    for (let col = 0; col < ROOM_COLS - 1; col++) {
+      const roomA = rooms[row * ROOM_COLS + col];
+      const roomB = rooms[row * ROOM_COLS + col + 1];
+      const wallX = roomA.rect.x + roomA.rect.w; // = roomB.rect.x
+      const openingCenter = roomA.rect.y + roomA.rect.h / 2;
+      const id = `corr_h_${col}_${row}`;
+      corridors.push({
+        id,
+        roomAId: roomA.id,
+        roomBId: roomB.id,
+        axis: "h",
+        wallCoord: wallX,
+        spanMin: roomA.rect.y,
+        spanMax: roomA.rect.y + roomA.rect.h,
+        openingCenter,
+        openingHalf: CORRIDOR_HALF,
+      });
+      roomA.corridorIds.push(id);
+      roomB.corridorIds.push(id);
+    }
+  }
+
+  // Vertical corridors (top-bottom connections)
+  for (let row = 0; row < ROOM_ROWS - 1; row++) {
+    for (let col = 0; col < ROOM_COLS; col++) {
+      const roomA = rooms[row * ROOM_COLS + col];
+      const roomB = rooms[(row + 1) * ROOM_COLS + col];
+      const wallY = roomA.rect.y + roomA.rect.h; // = roomB.rect.y
+      const openingCenter = roomA.rect.x + roomA.rect.w / 2;
+      const id = `corr_v_${col}_${row}`;
+      corridors.push({
+        id,
+        roomAId: roomA.id,
+        roomBId: roomB.id,
+        axis: "v",
+        wallCoord: wallY,
+        spanMin: roomA.rect.x,
+        spanMax: roomA.rect.x + roomA.rect.w,
+        openingCenter,
+        openingHalf: CORRIDOR_HALF,
+      });
+      roomA.corridorIds.push(id);
+      roomB.corridorIds.push(id);
+    }
+  }
+
+  // Assign room modifiers: pick 3 random non-boss, non-spawn rooms
+  const candidateRooms = rooms.filter(
+    (r) => !r.isBossRoom && r.id !== "room_1_1",
+  );
+  // Shuffle
+  for (let i = candidateRooms.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [candidateRooms[i], candidateRooms[j]] = [
+      candidateRooms[j],
+      candidateRooms[i],
+    ];
+  }
+  const modifierAssignments: Array<
+    "low_gravity" | "part_magnet" | "hazard_zone" | "turbo_current"
+  > = ["low_gravity", "part_magnet", "hazard_zone", "turbo_current"];
+  const turboDirections: Array<{ x: number; y: number }> = [
+    { x: 1, y: 0 },
+    { x: -1, y: 0 },
+    { x: 0, y: 1 },
+    { x: 0, y: -1 },
+  ];
+  for (
+    let mi = 0;
+    mi < modifierAssignments.length && mi < candidateRooms.length;
+    mi++
+  ) {
+    candidateRooms[mi].modifier = modifierAssignments[mi];
+    if (modifierAssignments[mi] === "turbo_current") {
+      candidateRooms[mi].currentDirection =
+        turboDirections[Math.floor(Math.random() * turboDirections.length)];
+    }
+  }
+  // Remaining rooms get null modifier (already undefined, but be explicit for a few)
+  for (const r of rooms) {
+    if (r.modifier === undefined) r.modifier = null;
+  }
+
+  // Assign danger zone: 1 random non-spawn, non-boss, unmodified room
+  const dzCandidates = rooms.filter(
+    (r) => !r.isBossRoom && r.id !== "room_1_1" && !r.modifier,
+  );
+  if (dzCandidates.length > 0) {
+    const dzRoom =
+      dzCandidates[Math.floor(Math.random() * dzCandidates.length)];
+    dzRoom.dangerZone = true;
+    dzRoom.dangerZoneCleared = false;
+  }
+  return { rooms, corridors };
+}
+
+export function getRoomAt(pos: Vec2, rooms: Room[]): Room | null {
+  for (const room of rooms) {
+    const r = room.rect;
+    if (
+      pos.x >= r.x &&
+      pos.x < r.x + r.w &&
+      pos.y >= r.y &&
+      pos.y < r.y + r.h
+    ) {
+      return room;
+    }
+  }
+  return null;
+}
+
+function applyWallCollisions(
+  entity: Entity,
+  corridors: Corridor[],
+  bossRoomUnlocked: boolean,
+): void {
+  const r = entity.radius;
+  for (const corr of corridors) {
+    // Skip boss room corridor if locked
+    if (!bossRoomUnlocked) {
+      if (corr.roomAId === "room_3_2" || corr.roomBId === "room_3_2") {
+        // Block this corridor entirely
+        if (corr.axis === "h") {
+          if (Math.abs(entity.pos.x - corr.wallCoord) < r + 80) {
+            if (entity.pos.y >= corr.spanMin && entity.pos.y <= corr.spanMax) {
+              if (entity.pos.x < corr.wallCoord) {
+                entity.pos.x = corr.wallCoord - r;
+                if (entity.vel.x > 0) entity.vel.x *= -0.5;
+              } else {
+                entity.pos.x = corr.wallCoord + r;
+                if (entity.vel.x < 0) entity.vel.x *= -0.5;
+              }
+            }
+          }
+        } else {
+          if (Math.abs(entity.pos.y - corr.wallCoord) < r + 80) {
+            if (entity.pos.x >= corr.spanMin && entity.pos.x <= corr.spanMax) {
+              if (entity.pos.y < corr.wallCoord) {
+                entity.pos.y = corr.wallCoord - r;
+                if (entity.vel.y > 0) entity.vel.y *= -0.5;
+              } else {
+                entity.pos.y = corr.wallCoord + r;
+                if (entity.vel.y < 0) entity.vel.y *= -0.5;
+              }
+            }
+          }
+        }
+        continue;
+      }
+    }
+
+    if (corr.axis === "h") {
+      // Vertical wall at x = wallCoord
+      if (Math.abs(entity.pos.x - corr.wallCoord) < r + 80) {
+        if (entity.pos.y >= corr.spanMin && entity.pos.y <= corr.spanMax) {
+          const inOpening =
+            entity.pos.y >= corr.openingCenter - corr.openingHalf + r &&
+            entity.pos.y <= corr.openingCenter + corr.openingHalf - r;
+          if (!inOpening) {
+            if (entity.pos.x < corr.wallCoord) {
+              entity.pos.x = corr.wallCoord - r;
+              if (entity.vel.x > 0) entity.vel.x *= -0.5;
+            } else {
+              entity.pos.x = corr.wallCoord + r;
+              if (entity.vel.x < 0) entity.vel.x *= -0.5;
+            }
+          }
+        }
+      }
+    } else {
+      // Horizontal wall at y = wallCoord
+      if (Math.abs(entity.pos.y - corr.wallCoord) < r + 80) {
+        if (entity.pos.x >= corr.spanMin && entity.pos.x <= corr.spanMax) {
+          const inOpening =
+            entity.pos.x >= corr.openingCenter - corr.openingHalf + r &&
+            entity.pos.x <= corr.openingCenter + corr.openingHalf - r;
+          if (!inOpening) {
+            if (entity.pos.y < corr.wallCoord) {
+              entity.pos.y = corr.wallCoord - r;
+              if (entity.vel.y > 0) entity.vel.y *= -0.5;
+            } else {
+              entity.pos.y = corr.wallCoord + r;
+              if (entity.vel.y < 0) entity.vel.y *= -0.5;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function clamp(v: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, v));
+}
+
+// Helper: cap an entity's velocity to prevent teleporting-like jumps
+function capEnemyVel(e: Entity, maxSpeed: number) {
+  const spd = Math.hypot(e.vel.x, e.vel.y);
+  if (spd > maxSpeed) {
+    e.vel.x = (e.vel.x / spd) * maxSpeed;
+    e.vel.y = (e.vel.y / spd) * maxSpeed;
+  }
+}
+
+function dist(a: Vec2, b: Vec2) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function makeEntity(
+  id: string,
+  name: string,
+  pos: Vec2,
+  radius: number,
+  maxHp: number,
+  isPlayer: boolean,
+): Entity {
+  return {
+    id,
+    name,
+    pos: { ...pos },
+    vel: { x: 0, y: 0 },
+    radius,
+    hp: maxHp,
+    maxHp,
+    parts: [],
+    angle: 0,
+    isPlayer,
+    isDead: false,
+    hitFlashTimer: 0,
+    isEnemy: !isPlayer,
+  };
+}
+
+function makeBigrockVertices(): { angle: number; r: number }[] {
+  const count = 7 + Math.floor(Math.random() * 3);
+  const verts: { angle: number; r: number }[] = [];
+  for (let i = 0; i < count; i++) {
+    verts.push({
+      angle: (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.5,
+      r: 0.7 + Math.random() * 0.5,
+    });
+  }
+  return verts;
+}
+
+function equipPart(entity: Entity, part: (typeof ALL_PARTS)[0]) {
+  if (entity.parts.length >= MAX_PARTS) return;
+  const ring: 0 | 1 = entity.parts.length < 4 ? 1 : 0;
+  const slotInRing = entity.parts.filter((p) => p.ring === ring).length;
+  const baseAngle = (slotInRing / 4) * Math.PI * 2;
+  const orbitR = ring === 1 ? INNER_RING_RADIUS : OUTER_RING_RADIUS;
+  const ep: EquippedPart = {
+    part,
+    orbitAngle: baseAngle,
+    orbitRadius: orbitR,
+    orbitVelX: 0,
+    orbitVelY: 0,
+    ring,
+    absorbCharges: part.effect.absorbsHits || 0,
+    shieldTimer: 0,
+  };
+  entity.parts.push(ep);
+  if (part.effect.hpBonus) {
+    entity.maxHp += part.effect.hpBonus;
+    entity.hp += part.effect.hpBonus;
+  }
+}
+
+function spawnEnemyInRoom(state: GameState, room: Room) {
+  if (room.enemyTypes.length === 0) return;
+
+  const type =
+    room.enemyTypes[Math.floor(Math.random() * room.enemyTypes.length)];
+
+  const configs: Record<
+    string,
+    { name: string; radius: number; maxHp: number }
+  > = {
+    gerald7: { name: "Gerald-7", radius: 20, maxHp: 60 },
+    confused_probe: { name: "Confused Probe", radius: 18, maxHp: 80 },
+    bigrock_steve: { name: "Bigrock Steve", radius: 42, maxHp: 200 },
+    glitch: { name: "Glitch", radius: 22, maxHp: 120 },
+    swarm: { name: "Swarm", radius: 8, maxHp: 30 },
+    leech: { name: "Leech", radius: 14, maxHp: 50 },
+    spiker: { name: "Spiker", radius: 20, maxHp: 60 },
+  };
+  const cfg = configs[type];
+  if (!cfg) return;
+
+  const pos: Vec2 = {
+    x: room.rect.x + 100 + Math.random() * (room.rect.w - 200),
+    y: room.rect.y + 100 + Math.random() * (room.rect.h - 200),
+  };
+
+  const scaledHp = Math.round(cfg.maxHp * (state.difficultyMult || 1));
+  const e = makeEntity(uid(), cfg.name, pos, cfg.radius, scaledHp, false);
+  e.enemyType = type;
+  e.homeRoomId = room.id;
+  if (type === "bigrock_steve") {
+    e.bigrockVertices = makeBigrockVertices();
+  }
+  if (type === "swarm") {
+    // Spawn swarms in groups of 3
+    for (let si = 0; si < 3; si++) {
+      const spos: Vec2 = {
+        x: pos.x + (Math.random() - 0.5) * 80,
+        y: pos.y + (Math.random() - 0.5) * 80,
+      };
+      const sw = makeEntity(uid(), "Swarm", spos, 8, 30, false);
+      sw.enemyType = "swarm";
+      sw.homeRoomId = room.id;
+      sw.swarmOrbitAngle = (si / 3) * Math.PI * 2;
+      sw.swarmBurstTimer = 120 + Math.floor(Math.random() * 60);
+      sw.swarmIsBursting = false;
+      sw.swarmBurstDuration = 0;
+      sw.aiState = {
+        mode: "swarm",
+        patrolTimer: 0,
+        confusedTimer: 0,
+        teleportTimer: 0,
+        teleportConfused: 0,
+        chargeTimer: 0,
+        isCharging: false,
+        shardTimer: 0,
+        flankAngle: 0,
+      };
+      state.enemies.push(sw);
+    }
+    return;
+  }
+
+  e.aiState = {
+    mode:
+      type === "gerald7"
+        ? "patrol"
+        : type === "confused_probe"
+          ? "confused"
+          : type === "bigrock_steve"
+            ? "drift"
+            : type === "glitch"
+              ? "patrol"
+              : type === "leech"
+                ? "leech"
+                : type === "spiker"
+                  ? "patrol"
+                  : "patrol",
+    patrolTimer: 0,
+    confusedTimer: 0,
+    teleportTimer: 120,
+    teleportConfused: 0,
+    chargeTimer: 180 + Math.floor(Math.random() * 180),
+    isCharging: false,
+    shardTimer: 0,
+    flankAngle: Math.random() * Math.PI * 2,
+  };
+
+  const partCount =
+    type === "bigrock_steve"
+      ? Math.floor(Math.random() * 2) + 2
+      : Math.floor(Math.random() * 3) + 1;
+  for (let i = 0; i < partCount; i++) {
+    equipPart(e, randomPartForBiome(room.biome));
+  }
+
+  // Danger zone boost
+  if (room.dangerZone) {
+    e.maxHp = Math.round(e.maxHp * 1.5);
+    e.hp = e.maxHp;
+    e.speedScale = (e.speedScale || 1.0) * 1.3;
+  }
+  state.enemies.push(e);
+}
+
+function spawnAdmiral(state: GameState) {
+  const bossRoom = state.rooms.find((r) => r.isBossRoom);
+  if (!bossRoom) return;
+  const pos: Vec2 = {
+    x: bossRoom.rect.x + bossRoom.rect.w / 2,
+    y: bossRoom.rect.y + bossRoom.rect.h / 2,
+  };
+  const e = makeEntity(uid(), "The Admiral", pos, 50, 800, false);
+  e.enemyType = "admiral";
+  e.isBoss = true;
+  e.homeRoomId = bossRoom.id;
+  e.aiState = {
+    mode: "boss",
+    patrolTimer: 0,
+    confusedTimer: 0,
+    teleportTimer: 0,
+    teleportConfused: 0,
+    shardTimer: 0,
+    flankAngle: 0,
+  };
+  for (let i = 0; i < 8; i++) {
+    equipPart(e, ALL_PARTS[Math.floor(Math.random() * ALL_PARTS.length)]);
+  }
+  state.enemies.push(e);
+  addKillFeed(state, "⚠️ THE ADMIRAL has appeared in the Dead Ship!");
+  state.soundEvents.push("boss_nearby");
+}
+
+function spawnSalvagerQueen(state: GameState) {
+  const sqRoom = state.rooms.find((r) => r.id === "room_2_0");
+  if (!sqRoom) return;
+  const pos: Vec2 = {
+    x: sqRoom.rect.x + sqRoom.rect.w / 2,
+    y: sqRoom.rect.y + sqRoom.rect.h / 2,
+  };
+  const e = makeEntity(uid(), "SALVAGER QUEEN", pos, 38, 450, false);
+  e.enemyType = "salvager_queen";
+  e.isBoss = false;
+  e.isMiniBoss = true;
+  e.homeRoomId = sqRoom.id;
+  e.aiState = {
+    mode: "boss",
+    patrolTimer: 0,
+    confusedTimer: 0,
+    teleportTimer: 0,
+    teleportConfused: 0,
+    shardTimer: 0,
+    flankAngle: 0,
+  };
+  for (let i = 0; i < 5; i++) {
+    equipPart(e, randomPartForBiome("nebula"));
+  }
+  state.enemies.push(e);
+  state.salvagerQueenAlive = true;
+  addKillFeed(state, "u26A0uFE0F SALVAGER QUEEN spotted in the Nebula!");
+  state.soundEvents.push("boss_nearby");
+}
+
+function createRivalBots(state: GameState) {
+  const rivalDefs = [
+    {
+      name: "NOODLE-9",
+      personality: "magnetic" as const,
+      color: "#88ffcc",
+      maxHp: 80,
+      roomId: "room_1_0",
+      emote: "???",
+    },
+    {
+      name: "Zippy",
+      personality: "zippy" as const,
+      color: "#ffcc44",
+      maxHp: 60,
+      roomId: "room_2_1",
+      emote: "zoom!",
+    },
+    {
+      name: "BIG CARL",
+      personality: "tanky" as const,
+      color: "#ff6644",
+      maxHp: 160,
+      roomId: "room_2_2",
+      emote: "BONK",
+    },
+    {
+      name: "404",
+      personality: "teleporter" as const,
+      color: "#cc44ff",
+      maxHp: 70,
+      roomId: "room_3_1",
+      emote: "ERR",
+    },
+    {
+      name: "Smol Bean",
+      personality: "smallhunter" as const,
+      color: "#44ffdd",
+      maxHp: 55,
+      roomId: "room_0_1",
+      emote: "eep!",
+    },
+    {
+      name: "GORF",
+      personality: "aggressive" as const,
+      color: "#ff4466",
+      maxHp: 90,
+      roomId: "room_2_0",
+      emote: "GORF!",
+    },
+    {
+      name: "STATIC",
+      personality: "jammer" as const,
+      color: "#FFD700",
+      maxHp: 120,
+      roomId: "room_0_2",
+      emote: "ZAP!",
+    },
+  ];
+
+  for (const def of rivalDefs) {
+    const room = state.rooms.find((r) => r.id === def.roomId);
+    if (!room) continue;
+    const pos: Vec2 = {
+      x: room.rect.x + 150 + Math.random() * (room.rect.w - 300),
+      y: room.rect.y + 150 + Math.random() * (room.rect.h - 300),
+    };
+    const e = makeEntity(uid(), def.name, pos, 22, def.maxHp, false);
+    e.isEnemy = false; // rival bots are not "enemies" per se
+    e.rivalPersonality = def.personality;
+    e.rivalColor = def.color;
+    e.homeRoomId = def.roomId;
+    e.aiState = {
+      mode:
+        def.personality === "teleporter"
+          ? "teleport"
+          : def.personality === "tanky"
+            ? "patrol"
+            : "patrol",
+      patrolTimer: Math.floor(Math.random() * 120),
+      confusedTimer: 90,
+      teleportTimer: 80 + Math.floor(Math.random() * 60),
+      teleportConfused: 0,
+      chargeTimer: 200 + Math.floor(Math.random() * 200),
+      isCharging: false,
+      shardTimer: 0,
+      flankAngle: Math.random() * Math.PI * 2,
+    };
+    e.speedScale = 1.0;
+    if (def.personality === "jammer") {
+      e.jammerCooldown = 120 + Math.floor(Math.random() * 100);
+      e.jammerPulseActive = false;
+      e.jammerSprintTimer = 0;
+    }
+    // Give them a couple of starter parts
+    for (let i = 0; i < 2; i++) {
+      equipPart(e, randomPartForBiome(room.biome));
+    }
+    state.enemies.push(e);
+  }
+}
+
+function spawnMeteors(state: GameState) {
+  const meteorRooms = state.rooms.filter(
+    (r) => r.biome === "junk_belt" || r.biome === "dead_ship",
+  );
+  for (const room of meteorRooms) {
+    const count = room.biome === "dead_ship" ? 3 : 2;
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 0.4 + Math.random() * 0.8;
+      const radius = 18 + Math.floor(Math.random() * 20);
+      const verts: { angle: number; r: number }[] = [];
+      const numVerts = 8 + Math.floor(Math.random() * 5);
+      for (let j = 0; j < numVerts; j++) {
+        verts.push({
+          angle: (j / numVerts) * Math.PI * 2 + (Math.random() - 0.5) * 0.4,
+          r: 0.7 + Math.random() * 0.4,
+        });
+      }
+      state.meteors.push({
+        id: uid(),
+        pos: {
+          x: room.rect.x + 100 + Math.random() * (room.rect.w - 200),
+          y: room.rect.y + 100 + Math.random() * (room.rect.h - 200),
+        },
+        vel: { x: Math.cos(angle) * speed, y: Math.sin(angle) * speed },
+        radius,
+        rotation: 0,
+        rotationSpeed: (Math.random() - 0.5) * 0.04,
+        vertices: verts,
+        roomId: room.id,
+      });
+    }
+  }
+}
+
+function spawnGravityWells(state: GameState) {
+  const wellRooms = state.rooms.filter(
+    (r) => r.biome === "event_horizon" || r.biome === "nebula",
+  );
+  // One per event_horizon room, 50% chance per nebula room
+  for (const room of wellRooms) {
+    if (room.biome === "nebula" && Math.random() < 0.5) continue;
+    state.gravityWells.push({
+      id: uid(),
+      pos: {
+        x: room.rect.x + room.rect.w / 2 + (Math.random() - 0.5) * 200,
+        y: room.rect.y + room.rect.h / 2 + (Math.random() - 0.5) * 200,
+      },
+      pullRadius: 280,
+      roomId: room.id,
+      angle: 0,
+    });
+  }
+}
+
+function spawnJunkPiles(state: GameState) {
+  for (const room of state.rooms) {
+    if (room.isBossRoom) continue;
+    const count = 2 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < count; i++) {
+      const numVerts = 6 + Math.floor(Math.random() * 4);
+      const verts: { angle: number; r: number }[] = [];
+      for (let j = 0; j < numVerts; j++) {
+        verts.push({
+          angle: (j / numVerts) * Math.PI * 2 + (Math.random() - 0.5) * 0.5,
+          r: 0.6 + Math.random() * 0.5,
+        });
+      }
+      const radius = 22 + Math.floor(Math.random() * 18);
+      const pile: JunkPile = {
+        id: uid(),
+        pos: {
+          x: room.rect.x + 120 + Math.random() * (room.rect.w - 240),
+          y: room.rect.y + 120 + Math.random() * (room.rect.h - 240),
+        },
+        hp: 40,
+        maxHp: 40,
+        radius,
+        vertices: verts,
+        roomId: room.id,
+        hitFlashTimer: 0,
+      };
+      state.junkPiles.push(pile);
+    }
+  }
+}
+
+function spawnFloatingParts(state: GameState) {
+  const floatTarget =
+    state.dailyChallenge?.id === "part_rain" ? 120 : FLOAT_PARTS_COUNT;
+  while (state.floatingParts.length < floatTarget) {
+    // Place in a random room
+    const room = state.rooms[Math.floor(Math.random() * state.rooms.length)];
+    const part = randomPartForBiome(room.biome);
+    state.floatingParts.push({
+      id: uid(),
+      part,
+      pos: {
+        x: room.rect.x + 50 + Math.random() * (room.rect.w - 100),
+        y: room.rect.y + 50 + Math.random() * (room.rect.h - 100),
+      },
+      vel: { x: (Math.random() - 0.5) * 0.3, y: (Math.random() - 0.5) * 0.3 },
+      angle: Math.random() * Math.PI * 2,
+      bobOffset: Math.random() * Math.PI * 2,
+      respawnTimer: 0,
+    });
+  }
+}
+
+function addKillFeed(state: GameState, text: string) {
+  state.killFeed.unshift({ id: uid(), text, life: 240 });
+  if (state.killFeed.length > 5) state.killFeed.length = 5;
+}
+
+function addDamageNum(
+  state: GameState,
+  pos: Vec2,
+  value: number,
+  isCrit = false,
+  isHeal = false,
+) {
+  state.damageNumbers.push({
+    id: uid(),
+    pos: { ...pos },
+    value,
+    isCrit,
+    isHeal,
+    life: 60,
+  });
+}
+
+function triggerScreenShake(
+  state: GameState,
+  intensity: number,
+  duration: number,
+) {
+  if (intensity > state.screenShake.intensity) {
+    state.screenShake.intensity = intensity;
+    state.screenShake.duration = duration;
+  }
+}
+
+function spawnDeathParticles(state: GameState, entity: Entity) {
+  const colors = ["#6c63ff", "#63e0ff", "#ffcc44", "#ff6b9d", "#7fff7f"];
+  const count = entity.isBoss
+    ? 40
+    : entity.enemyType === "bigrock_steve"
+      ? 25
+      : 16;
+  const speed = entity.isBoss
+    ? 6
+    : entity.enemyType === "bigrock_steve"
+      ? 4
+      : 3;
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2 + Math.random() * 0.4;
+    const spd = speed * (0.5 + Math.random());
+    state.particles.push({
+      id: uid(),
+      pos: { ...entity.pos },
+      vel: { x: Math.cos(a) * spd, y: Math.sin(a) * spd },
+      radius: (entity.isBoss ? 6 : 3) + Math.random() * 8,
+      color: colors[Math.floor(Math.random() * colors.length)],
+      life: 80 + Math.random() * 60,
+      maxLife: 140,
+      isFragment: i < count * 0.6,
+    });
+  }
+  if (entity.isBoss) {
+    for (let i = 0; i < 20; i++) {
+      const a = (i / 20) * Math.PI * 2;
+      state.particles.push({
+        id: uid(),
+        pos: { ...entity.pos },
+        vel: { x: Math.cos(a) * 8, y: Math.sin(a) * 8 },
+        radius: 8,
+        color: "#ffcc44",
+        life: 50,
+        maxLife: 50,
+        isFragment: false,
+      });
+    }
+  }
+}
+
+function spawnPickupFlash(state: GameState, pos: Vec2, rarity: string) {
+  const colors: Record<string, string> = {
+    common: "#aaaaaa",
+    uncommon: "#7fff7f",
+    rare: "#63e0ff",
+    epic: "#cc88ff",
+    legendary: "#ffcc44",
+  };
+  state.pickupFlashes.push({
+    id: uid(),
+    pos: { ...pos },
+    color: colors[rarity] || "#ffffff",
+    life: 30,
+    maxLife: 30,
+  });
+}
+
+function grantXP(state: GameState, amount: number) {
+  const p = state.player;
+  if (!p || p.level === undefined) return;
+  p.xp = (p.xp || 0) + amount;
+  if ((p.xp || 0) >= (p.xpToNextLevel || 140)) {
+    p.level = (p.level || 1) + 1;
+    p.xp = (p.xp || 0) - (p.xpToNextLevel || 140);
+    p.xpToNextLevel = Math.round((p.level * 80 + 60) * 0.75);
+    // Choose 3 random upgrades
+    const allChoices: LevelUpChoice[] = [
+      {
+        id: "speed",
+        name: "Overclocked Jets",
+        description: "+15% movement speed permanently",
+        effect: "speed",
+        icon: "⚡",
+      },
+      {
+        id: "ironshell",
+        name: "Iron Shell",
+        description: "+30 max HP and restore 30 HP",
+        effect: "ironshell",
+        icon: "🛡️",
+      },
+      {
+        id: "staticfield",
+        name: "Static Field",
+        description: "Damage aura grows, deals more dmg",
+        effect: "staticfield",
+        icon: "⚙️",
+      },
+      {
+        id: "sharpedge",
+        name: "Sharp Edge",
+        description: "+20% damage on all attacks",
+        effect: "sharpedge",
+        icon: "🗡️",
+      },
+      {
+        id: "nanobots",
+        name: "Nanobot Repair",
+        description: "+3 HP/sec regeneration",
+        effect: "nanobots",
+        icon: "🔧",
+      },
+    ];
+    // Fisher-Yates shuffle for unbiased card selection
+    for (let i = allChoices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [allChoices[i], allChoices[j]] = [allChoices[j], allChoices[i]];
+    }
+    const shuffled = allChoices;
+    state.levelUpChoices = shuffled.slice(0, 3);
+    state.levelUpPending = true;
+    state.soundEvents.push("level_up");
+    addKillFeed(state, `🎉 LEVEL UP! Now level ${p.level}!`);
+  }
+  // Trigger Salvager Queen at level 3
+  if (
+    (p.level || 1) === 3 &&
+    !state.salvagerQueenAlive &&
+    (state.salvagerQueenCooldown || 0) <= 0
+  ) {
+    setTimeout(() => spawnSalvagerQueen(state), 0);
+  }
+}
+
+export function applyLevelUpChoice(state: GameState, effect: string): void {
+  const p = state.player;
+  switch (effect) {
+    case "speed":
+      p.permSpeedMult = (p.permSpeedMult || 1) * 1.15;
+      p.permMaxSpeedBonus = (p.permMaxSpeedBonus || 0) + 1.5;
+      break;
+    case "ironshell":
+      p.maxHp += 30;
+      p.hp = Math.min(p.maxHp, p.hp + 30);
+      break;
+    case "staticfield":
+      p.permAuraBonus = (p.permAuraBonus || 0) + 20;
+      break;
+    case "sharpedge":
+      p.permDamageMult = (p.permDamageMult || 1) * 1.2;
+      break;
+    case "nanobots":
+      p.permRegenBonus = (p.permRegenBonus || 0) + 3;
+      break;
+  }
+  state.levelUpPending = false;
+  state.levelUpChoices = [];
+}
+
+function updateOrbit(entity: Entity, tick: number) {
+  for (let i = 0; i < entity.parts.length; i++) {
+    const ep = entity.parts[i];
+    const ring = ep.ring;
+    const slotIndex = entity.parts.filter(
+      (p, j) => p.ring === ring && j < i,
+    ).length;
+    const targetAngle = (slotIndex / 4) * Math.PI * 2 + tick * 0.032;
+    const targetR = ring === 1 ? INNER_RING_RADIUS : OUTER_RING_RADIUS;
+    const tx = entity.pos.x + Math.cos(targetAngle) * targetR;
+    const ty = entity.pos.y + Math.sin(targetAngle) * targetR;
+    const cx = entity.pos.x + Math.cos(ep.orbitAngle) * ep.orbitRadius;
+    const cy = entity.pos.y + Math.sin(ep.orbitAngle) * ep.orbitRadius;
+    ep.orbitVelX += (tx - cx) * ORBIT_SPRING;
+    ep.orbitVelY += (ty - cy) * ORBIT_SPRING;
+    ep.orbitVelX *= ORBIT_DAMPING;
+    ep.orbitVelY *= ORBIT_DAMPING;
+    const nx = cx + ep.orbitVelX;
+    const ny = cy + ep.orbitVelY;
+    ep.orbitAngle = Math.atan2(ny - entity.pos.y, nx - entity.pos.x);
+    ep.orbitRadius = Math.hypot(nx - entity.pos.x, ny - entity.pos.y);
+    if (ep.shieldTimer > 0) ep.shieldTimer -= 1 / 60;
+  }
+}
+
+function getEntitySpeed(entity: Entity): number {
+  let speed = BASE_SPEED;
+  for (const ep of entity.parts) {
+    if (ep.part.effect.speedMultiplier) speed *= ep.part.effect.speedMultiplier;
+    if (ep.part.effect.allStatsMultiplier)
+      speed *= ep.part.effect.allStatsMultiplier;
+  }
+  if (entity.permSpeedMult) speed *= entity.permSpeedMult;
+  return speed;
+}
+
+function getEntityDamage(entity: Entity): number {
+  let dmg = 10;
+  for (const ep of entity.parts) {
+    dmg += ep.part.effect.damageBonus || 0;
+    if (ep.part.effect.allStatsMultiplier)
+      dmg *= ep.part.effect.allStatsMultiplier;
+  }
+  if (entity.permDamageMult) dmg *= entity.permDamageMult;
+  return dmg;
+}
+
+function applyDamage(
+  state: GameState,
+  target: Entity,
+  attacker: Entity,
+  baseDmg: number,
+) {
+  if (target.isDead) return;
+  if (target.isPlayer && (target.spawnInvincTimer || 0) > 0) return;
+  if (target.isPlayer && (target.hitInvincibleTimer || 0) > 0) return;
+  const outerParts = target.parts.filter(
+    (p) => p.ring === 0 && p.absorbCharges > 0,
+  );
+  if (outerParts.length > 0) {
+    outerParts[0].absorbCharges--;
+    if (outerParts[0].absorbCharges <= 0) {
+      const idx = target.parts.indexOf(outerParts[0]);
+      const dropped = target.parts.splice(idx, 1)[0];
+      state.floatingParts.push({
+        id: uid(),
+        part: dropped.part,
+        pos: { ...target.pos },
+        vel: { x: (Math.random() - 0.5) * 2, y: (Math.random() - 0.5) * 2 },
+        angle: 0,
+        bobOffset: 0,
+        respawnTimer: 0,
+      });
+    }
+    addDamageNum(state, target.pos, 0, false, false);
+    return;
+  }
+  const shieldPart = target.parts.find(
+    (p) => p.part.effect.shieldCooldown && p.shieldTimer <= 0,
+  );
+  if (shieldPart) {
+    shieldPart.shieldTimer = shieldPart.part.effect.shieldCooldown || 8;
+    addDamageNum(state, target.pos, 0, false, false);
+    return;
+  }
+
+  // Active power-up shield
+  if (target.isPlayer) {
+    const shieldPU = state.activePowerUps.find(
+      (ap) => ap.type === "shield" && (ap.shieldCharges || 0) > 0,
+    );
+    if (shieldPU) {
+      shieldPU.shieldCharges = (shieldPU.shieldCharges || 1) - 1;
+      if (shieldPU.shieldCharges <= 0) {
+        state.activePowerUps = state.activePowerUps.filter(
+          (ap) => ap !== shieldPU,
+        );
+      }
+      addDamageNum(state, target.pos, 0, false, false);
+      return;
+    }
+  }
+
+  const isCrit = Math.random() < 0.08;
+  const finalDmg = Math.round(baseDmg * (isCrit ? 1.8 : 1));
+  target.hp -= finalDmg;
+  if (target.isPlayer) {
+    target.hitInvincibleTimer = 60;
+    state.lastDamageSource =
+      (attacker.isMiniBoss ? "SALVAGER QUEEN" : null) ||
+      attacker.rivalPersonality ||
+      attacker.name ||
+      attacker.enemyType ||
+      "enemy";
+  }
+  target.hitFlashTimer = 12;
+  target.hpBarDisplayTimer = 180;
+  addDamageNum(
+    state,
+    { x: target.pos.x, y: target.pos.y - 10 },
+    finalDmg,
+    isCrit,
+    false,
+  );
+
+  if (target.isPlayer) {
+    const shakeAmt = Math.min(14, finalDmg * 0.4);
+    triggerScreenShake(state, shakeAmt, 12);
+    state.soundEvents.push(finalDmg > 20 ? "hit_heavy" : "hit_light");
+  }
+
+  if (target.hp <= 0 && !target.isDead) {
+    target.isDead = true;
+    spawnDeathParticles(state, target);
+
+    for (const ep of target.parts) {
+      const dropChance =
+        target.isBoss || target.isMiniBoss
+          ? 1.0
+          : target.enemyType === "bigrock_steve"
+            ? 0.6
+            : 0.7;
+      if (Math.random() < dropChance) {
+        state.floatingParts.push({
+          id: uid(),
+          part: ep.part,
+          pos: {
+            x: target.pos.x + (Math.random() - 0.5) * 80,
+            y: target.pos.y + (Math.random() - 0.5) * 80,
+          },
+          vel: { x: (Math.random() - 0.5) * 4, y: (Math.random() - 0.5) * 4 },
+          angle: Math.random() * Math.PI * 2,
+          bobOffset: 0,
+          respawnTimer: 0,
+        });
+      }
+    }
+    if (target.isBoss) {
+      for (let i = 0; i < 4; i++) {
+        const bonusPart = randomPartForBiome("event_horizon");
+        state.floatingParts.push({
+          id: uid(),
+          part: bonusPart,
+          pos: {
+            x: target.pos.x + (Math.random() - 0.5) * 120,
+            y: target.pos.y + (Math.random() - 0.5) * 120,
+          },
+          vel: { x: (Math.random() - 0.5) * 5, y: (Math.random() - 0.5) * 5 },
+          angle: Math.random() * Math.PI * 2,
+          bobOffset: 0,
+          respawnTimer: 0,
+        });
+      }
+      triggerScreenShake(state, 20, 30);
+      state.soundEvents.push("boss_death");
+    } else {
+      state.soundEvents.push("enemy_death");
+      // Mini-boss: Salvager Queen death
+      if (target.isMiniBoss && target.enemyType === "drifter") {
+        // Drifter death: drop epic loot
+        for (let di = 0; di < 6; di++) {
+          const da = (di / 6) * Math.PI * 2;
+          const dropPart = randomPartForBiome("event_horizon");
+          if (di === 0) dropPart.rarity = "epic";
+          state.floatingParts.push({
+            id: uid(),
+            part: dropPart,
+            pos: {
+              x: target.pos.x + Math.cos(da) * 40,
+              y: target.pos.y + Math.sin(da) * 40,
+            },
+            vel: { x: Math.cos(da) * 3, y: Math.sin(da) * 3 },
+            angle: 0,
+            bobOffset: 0,
+            respawnTimer: 0,
+          });
+        }
+        addKillFeed(state, "💀 THE DRIFTER defeated! +300 score");
+        state.score += 300;
+        triggerScreenShake(state, 16, 20);
+        state.drifterAlive = false;
+        state.drifterCooldown = 14400; // respawn after 4 min
+      }
+      if (target.isMiniBoss && target.enemyType === "salvager_queen") {
+        for (let sqi = 0; sqi < 3; sqi++) {
+          const sqA = Math.random() * Math.PI * 2;
+          state.floatingParts.push({
+            id: uid(),
+            part: randomPartForBiome("nebula"),
+            pos: {
+              x: target.pos.x + Math.cos(sqA) * 30,
+              y: target.pos.y + Math.sin(sqA) * 30,
+            },
+            vel: { x: Math.cos(sqA) * 2.5, y: Math.sin(sqA) * 2.5 },
+            angle: 0,
+            bobOffset: 0,
+            respawnTimer: 0,
+          });
+        }
+        addKillFeed(state, "uD83CuDFC6 SALVAGER QUEEN defeated! +300 score");
+        state.score += 300;
+        triggerScreenShake(state, 16, 20);
+        state.salvagerQueenAlive = false;
+        state.salvagerQueenCooldown = 18000;
+        if (attacker.isPlayer) {
+          const playerKillEmotes = [
+            "BONK!",
+            "GOT 'EM!",
+            "WRECKED!",
+            "REKT!",
+            "EZ!",
+          ];
+          state.playerEmote = {
+            text: playerKillEmotes[
+              Math.floor(Math.random() * playerKillEmotes.length)
+            ],
+            life: 90,
+            maxLife: 90,
+          };
+        }
+      }
+    }
+
+    if (!target.isPlayer) {
+      state.botsDefeated++;
+      if (target.rivalPersonality && attacker.isPlayer) {
+        state.rivalsDefeated++;
+      }
+      // Sprint 26: Combo system
+      if (state.comboTimer > 0) {
+        state.comboCount++;
+      } else {
+        state.comboCount = 1;
+      }
+      state.comboTimer = 300;
+      const comboBonus = state.comboCount >= 2 ? 100 * state.comboCount : 0;
+      state.score += (target.isBoss ? 500 : 100) + comboBonus;
+      if (state.comboCount >= 2) state.soundEvents.push("combo_hit");
+      // XP grant
+      if (target.rivalPersonality) {
+        grantXP(state, 50);
+      } else {
+        grantXP(state, 30);
+      }
+      // Emote bubble for rival bots
+      if (target.rivalPersonality) {
+        const sadTexts = [
+          "noooo...",
+          "why me...",
+          "ow ow ow",
+          "...beep?",
+          "too soon",
+        ];
+        const sadIdx = Math.abs(target.id.charCodeAt(0)) % sadTexts.length;
+        target.emoteBubble = {
+          text: sadTexts[sadIdx],
+          life: 120,
+          maxLife: 120,
+        };
+      }
+      // Rival kills rival: show attacker emote and kill feed with attacker color
+      if (attacker.rivalPersonality && target.rivalPersonality) {
+        attacker.emoteBubble = {
+          text: rivalPhrase(RIVAL_VICTORY, attacker.rivalPersonality),
+          life: 90,
+          maxLife: 90,
+        };
+        addKillFeed(state, `⚔ ${attacker.name} eliminated ${target.name}`);
+      } else {
+        // Player kills rival: show player emote
+        if (attacker.isPlayer && target.rivalPersonality) {
+          const playerKillEmotes = [
+            "BONK!",
+            "GOT 'EM!",
+            "WRECKED!",
+            "REKT!",
+            "EZ!",
+          ];
+          state.playerEmote = {
+            text: playerKillEmotes[
+              Math.floor(Math.random() * playerKillEmotes.length)
+            ],
+            life: 90,
+            maxLife: 90,
+          };
+        }
+        addKillFeed(state, `${target.name} was bonked by ${attacker.name}`);
+      }
+
+      // Schedule respawn for non-boss enemies (10 seconds)
+      if (!target.isBoss && target.homeRoomId) {
+        target.respawnTimer = 600;
+        target.isDead = false; // keep in array for respawn
+        target.hp = target.maxHp;
+      }
+    }
+  }
+}
+
+export function createGameState(
+  playerName: string,
+  skinIndex: number,
+  trailStyle = 0,
+): GameState {
+  const { rooms, corridors } = generateMap();
+  // Player spawns in center of room [1,1]
+  const startRoom = rooms.find((r) => r.id === "room_1_1")!;
+  const spawnPos: Vec2 = {
+    x: startRoom.rect.x + startRoom.rect.w / 2,
+    y: startRoom.rect.y + startRoom.rect.h / 2,
+  };
+  const player = makeEntity(
+    "player",
+    playerName || "BOT-???",
+    spawnPos,
+    24,
+    120,
+    true,
+  );
+  player.xp = 0;
+  player.level = 1;
+  player.xpToNextLevel = 165;
+  player.permSpeedMult = 1;
+  player.permDamageMult = 1;
+  player.permRegenBonus = 0;
+  player.permAuraBonus = 0;
+  player.spawnInvincTimer = 180;
+  player.hitInvincibleTimer = 0;
+
+  // Daily challenge
+  const CHALLENGES: DailyChallenge[] = [
+    {
+      id: "double_meteors",
+      name: "Meteor Storm",
+      description: "2x meteors in all rooms",
+      emoji: "☄️",
+    },
+    {
+      id: "no_regen",
+      name: "No Regen",
+      description: "HP regeneration disabled",
+      emoji: "💀",
+    },
+    {
+      id: "speed_demon",
+      name: "Speed Demon",
+      description: "All entities move 40% faster",
+      emoji: "⚡",
+    },
+    {
+      id: "part_rain",
+      name: "Part Rain",
+      description: "Parts spawn twice as fast",
+      emoji: "🌧️",
+    },
+    {
+      id: "glass_cannon",
+      name: "Glass Cannon",
+      description: "2x damage, 50% HP",
+      emoji: "🔮",
+    },
+  ];
+  const dayIndex = Math.floor(Date.now() / 86400000);
+  const dailyChallenge = CHALLENGES[dayIndex % CHALLENGES.length];
+
+  const state: GameState = {
+    player,
+    enemies: [],
+    floatingParts: [],
+    particles: [],
+    damageNumbers: [],
+    camera: { ...spawnPos },
+    worldSize: WORLD_SIZE,
+    tick: 0,
+    score: 0,
+    startTime: Date.now(),
+    totalPartsCollected: 0,
+    botsDefeated: 0,
+    rivalsDefeated: 0,
+    currentBiome: "junk_belt",
+    lastBiome: "junk_belt",
+    biomeTransitionTimer: 0,
+    worldEvent: null,
+    eventTimer: 7200,
+    killFeed: [],
+    boostCharge: 100,
+    isBoosting: false,
+    boostTrail: [],
+    mousePos: { ...spawnPos },
+    keys: new Set(),
+    over: false,
+    playerName: playerName || "BOT-???",
+    skinIndex,
+    admiralSpawnTimer: ADMIRAL_SPAWN_INTERVAL,
+    screenShake: { x: 0, y: 0, duration: 0, intensity: 0 },
+    pickupFlashes: [],
+    soundEvents: [],
+    mobileJoystick: {
+      active: false,
+      startX: 0,
+      startY: 0,
+      curX: 0,
+      curY: 0,
+      dx: 0,
+      dy: 0,
+    },
+    isTouchDevice: false,
+    rooms,
+    corridors,
+    meteors: [],
+    gravityWells: [],
+    powerUps: [],
+    activePowerUps: [],
+    levelUpPending: false,
+    levelUpChoices: [],
+    bossRoomUnlocked: false,
+    dailyChallenge,
+    projectiles: [],
+    isChallengeRun: false,
+    challengeSeed: 0,
+    difficultyMult: 1,
+    junkPiles: [],
+    scrapCredits: loadSave().scrapCredits,
+    trailStyle,
+    powerUpSpawnTimer: 0,
+    signalBurstTimer: 0,
+    // Sprint 14
+    roomsVisited: 0,
+    peakPartsHeld: 0,
+    causeOfDeath: "unknown",
+    lastDamageSource: "unknown",
+    visitedRoomIds: new Set<string>(),
+    // Sprint 16
+    empPulseTimer: 0,
+    empPulseRoomId: undefined,
+    randomBuffPopup: null,
+    // Sprint 18
+    salvagerQueenAlive: false,
+    salvagerQueenCooldown: 0,
+    playerEmote: null,
+    // Sprint 18 new
+    shootMode: loadSave().shootMode || "single",
+    burstQueue: 0,
+    ramEnabled: loadSave().ramEnabled || false,
+    ramCooldown: 0,
+    waveDefenseActive: false,
+    waveDefenseWave: 0,
+    waveDefenseTimer: 0,
+    waveDefenseRoomId: "",
+    waveDefenseEnemiesRemaining: 0,
+    drifterAlive: false,
+    drifterCooldown: 0,
+    shockwaveFlash: 0,
+    // Sprint 24
+    launchedParts: [],
+    gunModeOverride: false,
+    enemyProjectiles: [],
+    waveRewardChest: null,
+    // Sprint 26
+    comboCount: 0,
+    comboTimer: 0,
+    comboEndFlash: null,
+    blackMarketItems: [],
+    blackMarketRoomId: undefined,
+    blackMarketVendorPos: undefined,
+    nearBlackMarketItemId: undefined,
+  };
+  prevPlayerRoomId = null; // reset room tracking
+
+  // Spawn initial enemies — distance-based difficulty graduation
+  const startRoomId = "room_1_1";
+  const adjacentRoomIds = new Set([
+    "room_0_1",
+    "room_2_1",
+    "room_1_0",
+    "room_1_2",
+  ]);
+  for (const room of rooms) {
+    if (room.isBossRoom) continue;
+    if (room.id === startRoomId) continue; // no enemies in spawn room
+    if (adjacentRoomIds.has(room.id)) {
+      // adjacent rooms: spawn exactly 1 Gerald-7 (easy intro)
+      const adjEnemy = makeEntity(
+        uid(),
+        "Gerald-7",
+        {
+          x: room.rect.x + 100 + Math.random() * (room.rect.w - 200),
+          y: room.rect.y + 100 + Math.random() * (room.rect.h - 200),
+        },
+        20,
+        60,
+        false,
+      );
+      adjEnemy.enemyType = "gerald7";
+      adjEnemy.homeRoomId = room.id;
+      adjEnemy.aiState = {
+        mode: "patrol",
+        patrolTimer: 0,
+        confusedTimer: 0,
+        teleportTimer: 0,
+        teleportConfused: 0,
+        chargeTimer: 180 + Math.floor(Math.random() * 180),
+        isCharging: false,
+        shardTimer: 0,
+        flankAngle: Math.random() * Math.PI * 2,
+      };
+      equipPart(adjEnemy, randomPartForBiome(room.biome));
+      state.enemies.push(adjEnemy);
+    } else {
+      // distant rooms: 1-2 normal enemies
+      const count = 1 + Math.floor(Math.random() * 2);
+      for (let i = 0; i < count; i++) {
+        spawnEnemyInRoom(state, room);
+      }
+    }
+  }
+
+  createRivalBots(state);
+  spawnMeteors(state);
+  spawnGravityWells(state);
+  spawnFloatingParts(state);
+  spawnJunkPiles(state);
+
+  // Sprint 26: Black Market room
+  {
+    const eligibleRooms = rooms.filter(
+      (r) => r.id !== "room_1_1" && !r.isBossRoom && !r.modifier,
+    );
+    if (eligibleRooms.length > 0) {
+      const bmRoom =
+        eligibleRooms[Math.floor(Math.random() * eligibleRooms.length)];
+      bmRoom.isBlackMarket = true;
+      state.blackMarketRoomId = bmRoom.id;
+      const cx = bmRoom.rect.x + bmRoom.rect.w / 2;
+      const cy = bmRoom.rect.y + bmRoom.rect.h / 2;
+      const powerupTypes: Array<"shield" | "magnet" | "speed" | "overclock"> = [
+        "shield",
+        "magnet",
+        "speed",
+        "overclock",
+      ];
+      const pu = powerupTypes[Math.floor(Math.random() * powerupTypes.length)];
+      const puLabel =
+        pu === "shield"
+          ? "🛡 Shield"
+          : pu === "magnet"
+            ? "🧲 Magnet"
+            : pu === "speed"
+              ? "⚡ Speed Surge"
+              : "⚙ Overclock";
+      state.blackMarketItems = [
+        {
+          id: uid(),
+          type: "powerup",
+          label: puLabel,
+          cost: 5,
+          pos: { x: cx - 120, y: cy },
+          sold: false,
+          powerupType: pu,
+        },
+        {
+          id: uid(),
+          type: "heal",
+          label: "❤️ Full Heal",
+          cost: 8,
+          pos: { x: cx, y: cy },
+          sold: false,
+        },
+        {
+          id: uid(),
+          type: "upgrade",
+          label: "🃏 Upgrade Card",
+          cost: 15,
+          pos: { x: cx + 120, y: cy },
+          sold: false,
+        },
+      ];
+      state.blackMarketVendorPos = { x: cx, y: cy - 100 };
+    }
+  }
+
+  // Apply daily challenge modifiers (only for challenge runs)
+  if (state.isChallengeRun) {
+    if (dailyChallenge.id === "glass_cannon") {
+      state.player.maxHp = Math.round(state.player.maxHp * 0.5);
+      state.player.hp = state.player.maxHp;
+      state.player.permDamageMult = 2.0;
+    }
+    if (dailyChallenge.id === "double_meteors") {
+      // Spawn additional meteors
+      spawnMeteors(state);
+    }
+  }
+
+  return state;
+}
+
+function fisherYatesShuffle<T>(arr: T[]): T[] {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function updatePowerUps(state: GameState): void {
+  state.powerUpSpawnTimer++;
+  if (state.powerUpSpawnTimer >= 1200) {
+    state.powerUpSpawnTimer = 0;
+    const shuffledRooms = fisherYatesShuffle(state.rooms);
+    for (const room of shuffledRooms) {
+      if (room.isBossRoom) continue;
+      const roomPUs = state.powerUps.filter((p) => p.roomId === room.id);
+      if (roomPUs.length === 0 && state.powerUps.length < 3) {
+        const types: Array<"shield" | "magnet" | "speed" | "overclock"> = [
+          "shield",
+          "magnet",
+          "speed",
+          "overclock",
+        ];
+        const t = types[Math.floor(Math.random() * types.length)];
+        const pu: PowerUp = {
+          id: Math.random().toString(36).slice(2),
+          type: t,
+          pos: {
+            x: room.rect.x + 80 + Math.random() * (room.rect.w - 160),
+            y: room.rect.y + 80 + Math.random() * (room.rect.h - 160),
+          },
+          radius: 20,
+          pulseTimer: 0,
+          roomId: room.id,
+        };
+        state.powerUps.push(pu);
+      }
+    }
+  }
+
+  for (const pu of state.powerUps) {
+    pu.pulseTimer += 0.05;
+  }
+
+  // Check player collision
+  const player = state.player;
+  for (let i = state.powerUps.length - 1; i >= 0; i--) {
+    const pu = state.powerUps[i];
+    const d = dist(player.pos, pu.pos);
+    if (d < player.radius + pu.radius + 10) {
+      state.powerUps.splice(i, 1);
+      const durations: Record<string, number> = {
+        shield: 900,
+        magnet: 720,
+        speed: 600,
+        overclock: 480,
+      };
+      const ap: ActivePowerUp = {
+        type: pu.type,
+        duration: durations[pu.type],
+        remaining: durations[pu.type],
+      };
+      if (pu.type === "shield") ap.shieldCharges = 3;
+      // Replace existing of same type
+      state.activePowerUps = state.activePowerUps.filter(
+        (a) => a.type !== pu.type,
+      );
+      state.activePowerUps.push(ap);
+      state.soundEvents.push(`powerup_${pu.type}`);
+    }
+  }
+}
+
+export function updateGame(state: GameState, canvas: HTMLCanvasElement): void {
+  if (state.over || state.levelUpPending) return;
+  state.tick++;
+
+  // Tick down spawn invincibility
+  if ((state.player.spawnInvincTimer || 0) > 0)
+    state.player.spawnInvincTimer!--;
+  if ((state.player.hitInvincibleTimer || 0) > 0)
+    state.player.hitInvincibleTimer!--;
+
+  // Difficulty ramp every 30 seconds
+  if (state.tick % 1800 === 0 && state.tick > 0) {
+    const prevMult = state.difficultyMult || 1;
+    state.difficultyMult = Math.min(2.0, prevMult + 0.05);
+    if (prevMult > 0 && state.difficultyMult !== prevMult) {
+      const scale = state.difficultyMult / prevMult;
+      for (const e of state.enemies) {
+        if (e.rivalPersonality) {
+          e.maxHp = e.maxHp * scale;
+          e.hp = Math.min(e.hp * scale, e.maxHp);
+          // Scale rival speed up to 1.5x initial
+          const initial = e.speedScale || 1.0;
+          e.speedScale = Math.min(1.5, initial + 0.1);
+        }
+      }
+    }
+  }
+
+  // Tick down active power-ups
+  state.activePowerUps = state.activePowerUps.filter((ap) => {
+    ap.remaining--;
+    return ap.remaining > 0;
+  });
+
+  updatePowerUps(state);
+  updateProjectiles(state);
+  updateEnemyProjectiles(state);
+  updateWaveRewardChest(state);
+  updateLaunchedParts(state);
+
+  // Sprint 26: Black Market proximity + purchase
+  state.nearBlackMarketItemId = undefined;
+  const playerRoom = state.rooms.find(
+    (r) =>
+      state.player.pos.x >= r.rect.x &&
+      state.player.pos.x < r.rect.x + r.rect.w &&
+      state.player.pos.y >= r.rect.y &&
+      state.player.pos.y < r.rect.y + r.rect.h,
+  );
+  if (playerRoom?.isBlackMarket) {
+    const buyPressed = state.keys.has("e") || state.keys.has("E");
+    for (const item of state.blackMarketItems) {
+      if (item.sold) continue;
+      const d = dist(state.player.pos, item.pos);
+      if (d < 80) {
+        state.nearBlackMarketItemId = item.id;
+        if (buyPressed && state.scrapCredits >= item.cost) {
+          state.scrapCredits -= item.cost;
+          item.sold = true;
+          if (item.type === "heal") {
+            state.player.hp = state.player.maxHp;
+          } else if (item.type === "powerup" && item.powerupType) {
+            const durations: Record<string, number> = {
+              shield: 900,
+              magnet: 720,
+              speed: 600,
+              overclock: 480,
+            };
+            const ap: ActivePowerUp = {
+              type: item.powerupType,
+              duration: durations[item.powerupType],
+              remaining: durations[item.powerupType],
+            };
+            if (item.powerupType === "shield") ap.shieldCharges = 3;
+            state.activePowerUps = state.activePowerUps.filter(
+              (a) => a.type !== item.powerupType,
+            );
+            state.activePowerUps.push(ap);
+            state.soundEvents.push(`powerup_${item.powerupType}`);
+          } else if (item.type === "upgrade") {
+            // Generate level up card
+            const allChoices: LevelUpChoice[] = [
+              {
+                id: "speed",
+                name: "Overclocked Jets",
+                description: "+15% movement speed permanently",
+                effect: "speed",
+                icon: "⚡",
+              },
+              {
+                id: "ironshell",
+                name: "Iron Shell",
+                description: "+30 max HP and restore 30 HP",
+                effect: "ironshell",
+                icon: "🛡️",
+              },
+              {
+                id: "staticfield",
+                name: "Static Field",
+                description: "Damage aura grows, deals more dmg",
+                effect: "staticfield",
+                icon: "⚙️",
+              },
+              {
+                id: "sharpedge",
+                name: "Sharp Edge",
+                description: "+20% damage on all attacks",
+                effect: "sharpedge",
+                icon: "🗡️",
+              },
+              {
+                id: "nanobots",
+                name: "Nanobot Repair",
+                description: "+3 HP/sec regeneration",
+                effect: "nanobots",
+                icon: "🔧",
+              },
+            ];
+            for (let ci = allChoices.length - 1; ci > 0; ci--) {
+              const cj = Math.floor(Math.random() * (ci + 1));
+              [allChoices[ci], allChoices[cj]] = [
+                allChoices[cj],
+                allChoices[ci],
+              ];
+            }
+            state.levelUpChoices = allChoices.slice(0, 3);
+            state.levelUpPending = true;
+          } else if (item.type === "part") {
+            const newPart = randomPartForBiome(playerRoom.biome);
+            newPart.rarity = "rare";
+            state.floatingParts.push({
+              id: uid(),
+              part: newPart,
+              pos: { ...state.player.pos },
+              vel: { x: 0, y: -2 },
+              angle: 0,
+              bobOffset: 0,
+              respawnTimer: 0,
+            });
+          }
+          state.soundEvents.push("pickup");
+          state.pickupFlashes.push({
+            id: uid(),
+            pos: { ...item.pos },
+            color: "#ffd700",
+            life: 30,
+            maxLife: 30,
+          });
+          addKillFeed(state, `💰 Purchased: ${item.label}`);
+        }
+        break;
+      }
+    }
+  }
+
+  const { player, keys } = state;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  // Camera smooth follow
+  state.camera.x += (player.pos.x - state.camera.x) * 0.1;
+  state.camera.y += (player.pos.y - state.camera.y) * 0.1;
+
+  // Screen shake update
+  if (state.screenShake.duration > 0) {
+    state.screenShake.duration--;
+    const s = state.screenShake.intensity;
+    state.screenShake.x = (Math.random() - 0.5) * s;
+    state.screenShake.y = (Math.random() - 0.5) * s;
+    state.screenShake.intensity *= 0.85;
+    if (state.screenShake.duration <= 0) {
+      state.screenShake.x = 0;
+      state.screenShake.y = 0;
+      state.screenShake.intensity = 0;
+    }
+  }
+
+  // Biome tracking via rooms
+  const currentRoom = getRoomAt(player.pos, state.rooms);
+  if (currentRoom && !state.visitedRoomIds.has(currentRoom.id)) {
+    state.visitedRoomIds.add(currentRoom.id);
+    state.roomsVisited++;
+  }
+  // Check for room transition (territorial emotes)
+  if (currentRoom && currentRoom.id !== prevPlayerRoomId) {
+    const enteredRoomId = currentRoom.id;
+    for (const rival of state.enemies) {
+      if (
+        !rival.rivalPersonality ||
+        rival.isDead ||
+        (rival.respawnTimer || 0) > 0
+      )
+        continue;
+      if (rival.homeRoomId === enteredRoomId) {
+        const inRoom =
+          rival.pos.x >= currentRoom.rect.x &&
+          rival.pos.x < currentRoom.rect.x + currentRoom.rect.w &&
+          rival.pos.y >= currentRoom.rect.y &&
+          rival.pos.y < currentRoom.rect.y + currentRoom.rect.h;
+        if (inRoom && (rival.territorialEmoteCooldown || 0) <= 0) {
+          const territEmoteMap: Record<string, string> = {
+            magnetic: "MINE!",
+            zippy: "MY TURF!",
+            tanky: "MY HOUSE!",
+            teleporter: "ERR_TRESPASS",
+            smallhunter: "TOO BIG!",
+            aggressive: "GET OUT!",
+            jammer: "BUZZ OFF!",
+          };
+          rival.emoteBubble = {
+            text:
+              territEmoteMap[rival.rivalPersonality || "magnetic"] ||
+              "MY TURF!",
+            life: 120,
+            maxLife: 120,
+          };
+          rival.territorialEmoteCooldown = 600;
+        }
+      }
+    }
+    prevPlayerRoomId = enteredRoomId;
+  }
+  const newBiome = currentRoom ? currentRoom.biome : state.currentBiome;
+  if (newBiome !== state.currentBiome) {
+    state.lastBiome = state.currentBiome;
+    state.currentBiome = newBiome;
+    state.biomeTransitionTimer = 90;
+    state.soundEvents.push("biome_change");
+    const biomeNames: Record<string, string> = {
+      junk_belt: "JUNK BELT",
+      nebula: "THE NEBULA",
+      event_horizon: "EVENT HORIZON",
+      dead_ship: "DEAD SHIP",
+      crystal_field: "CRYSTAL FIELD",
+    };
+    addKillFeed(state, `Entering ${biomeNames[newBiome]}`);
+  }
+  if (state.biomeTransitionTimer > 0) state.biomeTransitionTimer--;
+
+  // Boss room unlock at level 5
+  if (!state.bossRoomUnlocked && (player.level || 1) >= 5) {
+    state.bossRoomUnlocked = true;
+    addKillFeed(state, "🔓 DEAD SHIP unlocked! The Admiral awaits...");
+    state.soundEvents.push("boss_room_unlock");
+  }
+
+  // Player input
+  let ax = 0;
+  let ay = 0;
+  if (keys.has("ArrowLeft") || keys.has("a") || keys.has("A")) ax -= 1;
+  if (keys.has("ArrowRight") || keys.has("d") || keys.has("D")) ax += 1;
+  if (keys.has("ArrowUp") || keys.has("w") || keys.has("W")) ay -= 1;
+  if (keys.has("ArrowDown") || keys.has("s") || keys.has("S")) ay += 1;
+
+  if (state.mobileJoystick.active) {
+    ax = state.mobileJoystick.dx;
+    ay = state.mobileJoystick.dy;
+  }
+
+  let spd = getEntitySpeed(player);
+  if (
+    state.activePowerUps.some((ap) => ap.type === "speed") &&
+    (state.empPulseTimer || 0) <= 0
+  )
+    spd *= 2.0;
+  if (state.dailyChallenge?.id === "speed_demon") spd *= 1.8;
+  const len = Math.hypot(ax, ay);
+  if (len > 0) {
+    player.vel.x += (ax / len) * spd;
+    player.vel.y += (ay / len) * spd;
+  }
+
+  // Boost
+  const boostKey = keys.has(" ") || keys.has("Space") || keys.has("boost");
+  const wasNotBoosting = !state.isBoosting;
+  if (boostKey && state.boostCharge > 10) {
+    state.isBoosting = true;
+    state.boostCharge = Math.max(0, state.boostCharge - BOOST_DRAIN);
+    const bspd = Math.hypot(player.vel.x, player.vel.y);
+    if (bspd > 0) {
+      player.vel.x += (player.vel.x / bspd) * BOOST_SPEED_ADD * 0.1;
+      player.vel.y += (player.vel.y / bspd) * BOOST_SPEED_ADD * 0.1;
+    }
+    state.boostTrail.unshift({ ...player.pos });
+    if (state.boostTrail.length > 24) state.boostTrail.length = 24;
+    if (wasNotBoosting) state.soundEvents.push("boost_start");
+  } else {
+    state.isBoosting = false;
+    state.boostCharge = Math.min(100, state.boostCharge + BOOST_REGEN);
+    if (state.boostTrail.length > 0) state.boostTrail.pop();
+  }
+
+  const speed = Math.hypot(player.vel.x, player.vel.y);
+  const maxSpd =
+    MAX_SPEED + (state.isBoosting ? 6 : 0) + (player.permMaxSpeedBonus || 0);
+  if (speed > maxSpd) {
+    player.vel.x = (player.vel.x / speed) * maxSpd;
+    player.vel.y = (player.vel.y / speed) * maxSpd;
+  }
+
+  player.vel.x *= DRAG;
+  player.vel.y *= DRAG;
+  player.pos.x = clamp(
+    player.pos.x + player.vel.x,
+    player.radius + ROOM_MARGIN_X,
+    WORLD_SIZE -
+      player.radius -
+      (WORLD_SIZE - (ROOM_MARGIN_X + ROOM_COLS * ROOM_W)),
+  );
+  player.pos.y = clamp(
+    player.pos.y + player.vel.y,
+    player.radius + ROOM_MARGIN_Y,
+    WORLD_SIZE -
+      player.radius -
+      (WORLD_SIZE - (ROOM_MARGIN_Y + ROOM_ROWS * ROOM_H)),
+  );
+
+  // Wall collision for player
+  applyWallCollisions(player, state.corridors, state.bossRoomUnlocked);
+
+  // Junk pile collision for player
+  for (let jpIdx = state.junkPiles.length - 1; jpIdx >= 0; jpIdx--) {
+    const pile = state.junkPiles[jpIdx];
+    const jpd = dist(player.pos, pile.pos);
+    const jpMinD = player.radius + pile.radius;
+    if (jpd < jpMinD && jpd > 0) {
+      const nx = (player.pos.x - pile.pos.x) / jpd;
+      const ny = (player.pos.y - pile.pos.y) / jpd;
+      player.pos.x = pile.pos.x + nx * jpMinD;
+      player.pos.y = pile.pos.y + ny * jpMinD;
+      const dot = player.vel.x * nx + player.vel.y * ny;
+      if (dot < 0) {
+        player.vel.x -= dot * nx;
+        player.vel.y -= dot * ny;
+      }
+      // Player ram damage on junk pile when boosting
+      if (state.isBoosting) {
+        pile.hp -= 15;
+        pile.hitFlashTimer = 8;
+        if (pile.hp <= 0) {
+          const pileRoom = state.rooms.find((r) => r.id === pile.roomId);
+          const biome = pileRoom ? pileRoom.biome : "junk_belt";
+          const dropCount = 1 + Math.floor(Math.random() * 2);
+          for (let di = 0; di < dropCount; di++) {
+            const da = Math.random() * Math.PI * 2;
+            state.floatingParts.push({
+              id: uid(),
+              part: randomPartForBiome(biome),
+              pos: {
+                x: pile.pos.x + Math.cos(da) * 20,
+                y: pile.pos.y + Math.sin(da) * 20,
+              },
+              vel: { x: Math.cos(da) * 1.5, y: Math.sin(da) * 1.5 },
+              angle: 0,
+              bobOffset: Math.random() * Math.PI * 2,
+              respawnTimer: 0,
+            });
+          }
+          for (let pi2 = 0; pi2 < 7; pi2++) {
+            const pa = Math.random() * Math.PI * 2;
+            state.particles.push({
+              id: uid(),
+              pos: { ...pile.pos },
+              vel: {
+                x: Math.cos(pa) * (1 + Math.random() * 3),
+                y: Math.sin(pa) * (1 + Math.random() * 3),
+              },
+              radius: 4 + Math.random() * 4,
+              color: Math.random() < 0.5 ? "#886644" : "#aaaaaa",
+              life: 35,
+              maxLife: 35,
+            });
+          }
+          state.score += 15;
+          state.soundEvents.push("pickup_common");
+          state.junkPiles.splice(jpIdx, 1);
+        }
+      }
+    }
+  }
+
+  // Player faces mouse
+  const camOffX = state.camera.x - w / 2;
+  const camOffY = state.camera.y - h / 2;
+  player.angle = Math.atan2(
+    state.mousePos.y + camOffY - player.pos.y,
+    state.mousePos.x + camOffX - player.pos.x,
+  );
+
+  // Biome-specific effects
+  if (state.currentBiome === "nebula") {
+    if (state.tick % 180 === 0) {
+      player.vel.x += (Math.random() - 0.5) * 2;
+      player.vel.y += (Math.random() - 0.5) * 2;
+      {
+        const pvLen = Math.hypot(player.vel.x, player.vel.y);
+        if (pvLen > maxSpd) {
+          player.vel.x = (player.vel.x / pvLen) * maxSpd;
+          player.vel.y = (player.vel.y / pvLen) * maxSpd;
+        }
+      }
+    }
+  } else if (state.currentBiome === "event_horizon") {
+    const ehRoom =
+      currentRoom && currentRoom.biome === "event_horizon"
+        ? currentRoom
+        : state.rooms.find((r) => r.biome === "event_horizon");
+    if (ehRoom) {
+      const cx = ehRoom.rect.x + ehRoom.rect.w / 2;
+      const cy = ehRoom.rect.y + ehRoom.rect.h / 2;
+      const dx = cx - player.pos.x;
+      const dy = cy - player.pos.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 10) {
+        player.vel.x += (dx / d) * 0.04;
+        player.vel.y += (dy / d) * 0.04;
+        {
+          const pvLen = Math.hypot(player.vel.x, player.vel.y);
+          if (pvLen > maxSpd) {
+            player.vel.x = (player.vel.x / pvLen) * maxSpd;
+            player.vel.y = (player.vel.y / pvLen) * maxSpd;
+          }
+        }
+      }
+    }
+  }
+
+  // Room modifier effects
+  if (currentRoom) {
+    if (currentRoom.modifier === "low_gravity") {
+      // Simulate low gravity: apply small impulse in direction of current velocity
+      const velLen = Math.hypot(player.vel.x, player.vel.y);
+      if (velLen > 0.1) {
+        player.vel.x += (player.vel.x / velLen) * 0.18;
+        player.vel.y += (player.vel.y / velLen) * 0.18;
+        {
+          const pvLen = Math.hypot(player.vel.x, player.vel.y);
+          if (pvLen > maxSpd) {
+            player.vel.x = (player.vel.x / pvLen) * maxSpd;
+            player.vel.y = (player.vel.y / pvLen) * maxSpd;
+          }
+        }
+      }
+    }
+    if (currentRoom.modifier === "part_magnet") {
+      // Pull all floatingParts in this room toward room center
+      const cx = currentRoom.rect.x + currentRoom.rect.w / 2;
+      const cy = currentRoom.rect.y + currentRoom.rect.h / 2;
+      for (const fp of state.floatingParts) {
+        if (
+          fp.pos.x >= currentRoom.rect.x &&
+          fp.pos.x < currentRoom.rect.x + currentRoom.rect.w &&
+          fp.pos.y >= currentRoom.rect.y &&
+          fp.pos.y < currentRoom.rect.y + currentRoom.rect.h
+        ) {
+          const fdx = cx - fp.pos.x;
+          const fdy = cy - fp.pos.y;
+          const fd = Math.hypot(fdx, fdy) || 1;
+          fp.vel.x += (fdx / fd) * 0.05;
+          fp.vel.y += (fdy / fd) * 0.05;
+        }
+      }
+    }
+    if (
+      currentRoom.modifier === "turbo_current" &&
+      currentRoom.currentDirection
+    ) {
+      // Apply a persistent directional force on player
+      player.vel.x += currentRoom.currentDirection.x * 0.15;
+      player.vel.y += currentRoom.currentDirection.y * 0.15;
+      {
+        const pvLen = Math.hypot(player.vel.x, player.vel.y);
+        if (pvLen > maxSpd) {
+          player.vel.x = (player.vel.x / pvLen) * maxSpd;
+          player.vel.y = (player.vel.y / pvLen) * maxSpd;
+        }
+      }
+    }
+    if (currentRoom.modifier === "hazard_zone") {
+      // Increment pulse timer; at 600 fire shockwave
+      currentRoom.hazardPulseTimer = (currentRoom.hazardPulseTimer || 0) + 1;
+      if (currentRoom.hazardPulseTimer >= 600) {
+        currentRoom.hazardPulseTimer = 0;
+        state.shockwaveFlash = 30;
+        const rcx = currentRoom.rect.x + currentRoom.rect.w / 2;
+        const rcy = currentRoom.rect.y + currentRoom.rect.h / 2;
+        // Push player
+        const pdx = player.pos.x - rcx;
+        const pdy = player.pos.y - rcy;
+        const pdlen = Math.hypot(pdx, pdy) || 1;
+        player.vel.x += (pdx / pdlen) * 8;
+        player.vel.y += (pdy / pdlen) * 8;
+        {
+          const pvLen = Math.hypot(player.vel.x, player.vel.y);
+          if (pvLen > maxSpd) {
+            player.vel.x = (player.vel.x / pvLen) * maxSpd;
+            player.vel.y = (player.vel.y / pvLen) * maxSpd;
+          }
+        }
+        triggerScreenShake(state, 8, 12);
+        state.soundEvents.push("hit_heavy");
+        // Push enemies in this room
+        for (const e of state.enemies) {
+          if (e.isDead || (e.respawnTimer || 0) > 0) continue;
+          if (
+            e.pos.x >= currentRoom.rect.x &&
+            e.pos.x < currentRoom.rect.x + currentRoom.rect.w &&
+            e.pos.y >= currentRoom.rect.y &&
+            e.pos.y < currentRoom.rect.y + currentRoom.rect.h
+          ) {
+            const edx = e.pos.x - rcx;
+            const edy = e.pos.y - rcy;
+            const edlen = Math.hypot(edx, edy) || 1;
+            e.vel.x += (edx / edlen) * 8;
+            e.vel.y += (edy / edlen) * 8;
+            capEnemyVel(e, 5.0);
+            // Post-impulse position clamp
+            {
+              const eRoom = state.rooms.find(
+                (r) =>
+                  e.pos.x >= r.rect.x &&
+                  e.pos.x < r.rect.x + r.rect.w &&
+                  e.pos.y >= r.rect.y &&
+                  e.pos.y < r.rect.y + r.rect.h,
+              );
+              if (eRoom) {
+                e.pos.x = clamp(
+                  e.pos.x,
+                  eRoom.rect.x + e.radius + 10,
+                  eRoom.rect.x + eRoom.rect.w - e.radius - 10,
+                );
+                e.pos.y = clamp(
+                  e.pos.y,
+                  eRoom.rect.y + e.radius + 10,
+                  eRoom.rect.y + eRoom.rect.h - e.radius - 10,
+                );
+              } else {
+                e.pos.x = clamp(e.pos.x, 200, 5400);
+                e.pos.y = clamp(e.pos.y, 200, 4500);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // Tick down shockwave flash
+  if ((state.shockwaveFlash || 0) > 0) state.shockwaveFlash--;
+
+  // Player parts effects
+  let totalRegen = player.permRegenBonus || 0;
+  let totalSelfDmg = 0;
+  let hasMagnet = false;
+  let magnetRadius = 0;
+  for (const ep of player.parts) {
+    if (ep.part.effect.hpRegenPerSec)
+      totalRegen += ep.part.effect.hpRegenPerSec;
+    if (ep.part.effect.selfDamagePerSec)
+      totalSelfDmg += ep.part.effect.selfDamagePerSec;
+    if (ep.part.effect.pullRadius) {
+      hasMagnet = true;
+      magnetRadius = Math.max(magnetRadius, ep.part.effect.pullRadius);
+    }
+  }
+  if (totalRegen > 0 && state.dailyChallenge?.id !== "no_regen") {
+    player.hp = Math.min(player.maxHp, player.hp + totalRegen / 60);
+  }
+  if (totalSelfDmg > 0 && state.tick % 60 === 0) {
+    player.hp -= totalSelfDmg;
+    addDamageNum(state, player.pos, Math.round(totalSelfDmg), false, false);
+  }
+
+  // Magnet effect
+  const hasMagnetPU =
+    state.activePowerUps.some((ap) => ap.type === "magnet") &&
+    (state.empPulseTimer || 0) <= 0;
+  const effectiveMagnetRadius = hasMagnet
+    ? hasMagnetPU
+      ? Math.max(magnetRadius, 600)
+      : magnetRadius
+    : hasMagnetPU
+      ? 600
+      : 0;
+  if (hasMagnet || hasMagnetPU) {
+    for (const fp of state.floatingParts) {
+      const d = dist(player.pos, fp.pos);
+      if (d < effectiveMagnetRadius && d > 5) {
+        const pull = hasMagnetPU ? 1.5 : 0.5;
+        fp.vel.x += ((player.pos.x - fp.pos.x) / d) * pull;
+        fp.vel.y += ((player.pos.y - fp.pos.y) / d) * pull;
+      }
+    }
+  }
+
+  // Gravity wells
+  for (const gw of state.gravityWells) {
+    gw.angle += 0.02;
+    const pullEntities: Entity[] = [
+      player,
+      ...state.enemies.filter((e) => !e.isDead && (e.respawnTimer || 0) <= 0),
+    ];
+    if (dist(player.pos, gw.pos) < gw.pullRadius && state.tick % 120 === 0) {
+      state.soundEvents.push("gravity_hum");
+    }
+    for (const entity of pullEntities) {
+      const d = dist(entity.pos, gw.pos);
+      if (d < gw.pullRadius && d > 20) {
+        const force = (1 - d / gw.pullRadius) * 0.12;
+        const dx = gw.pos.x - entity.pos.x;
+        const dy = gw.pos.y - entity.pos.y;
+        entity.vel.x += (dx / d) * force;
+        entity.vel.y += (dy / d) * force;
+        // Cap velocity after gravity pull to prevent unbounded accumulation
+        if (entity !== player) {
+          capEnemyVel(entity, 3.5);
+        } else {
+          const pvLen = Math.hypot(player.vel.x, player.vel.y);
+          if (pvLen > maxSpd) {
+            player.vel.x = (player.vel.x / pvLen) * maxSpd;
+            player.vel.y = (player.vel.y / pvLen) * maxSpd;
+          }
+        }
+      }
+    }
+    // Also pull floating parts
+    for (const fp of state.floatingParts) {
+      const d = dist(fp.pos, gw.pos);
+      if (d < gw.pullRadius && d > 20) {
+        const force = (1 - d / gw.pullRadius) * 0.06;
+        const dx = gw.pos.x - fp.pos.x;
+        const dy = gw.pos.y - fp.pos.y;
+        fp.vel.x += (dx / d) * force;
+        fp.vel.y += (dy / d) * force;
+      }
+    }
+  }
+
+  updateOrbit(player, state.tick);
+  if (player.hitFlashTimer > 0) player.hitFlashTimer--;
+
+  // Part collection
+  for (let i = state.floatingParts.length - 1; i >= 0; i--) {
+    const fp = state.floatingParts[i];
+    if (fp.respawnTimer > 0) {
+      fp.respawnTimer--;
+      continue;
+    }
+    fp.pos.x += fp.vel.x;
+    fp.pos.y += fp.vel.y;
+    fp.vel.x *= 0.98;
+    fp.vel.y *= 0.98;
+    fp.angle += 0.02;
+
+    // Signal burst: vacuum pull toward player
+    if ((state.signalBurstTimer || 0) > 0) {
+      const sbDist = dist(player.pos, fp.pos);
+      if (sbDist < 600 && sbDist > player.radius + 18) {
+        const sbDx = player.pos.x - fp.pos.x;
+        const sbDy = player.pos.y - fp.pos.y;
+        const sbLen = sbDist || 1;
+        fp.vel.x += (sbDx / sbLen) * 0.8;
+        fp.vel.y += (sbDy / sbLen) * 0.8;
+      }
+    }
+    if (dist(player.pos, fp.pos) < player.radius + 18) {
+      if (player.parts.length < MAX_PARTS) {
+        equipPart(player, fp.part);
+        // Corrupted Memory Chip: apply a random extra bonus
+        if (fp.part.id === "corrupted_chip") {
+          const roll = Math.floor(Math.random() * 3);
+          const ep = player.parts[player.parts.length - 1];
+          if (roll === 0) {
+            ep.part = {
+              ...ep.part,
+              effect: {
+                ...ep.part.effect,
+                damageBonus: (ep.part.effect.damageBonus || 0) + 8,
+              },
+            };
+            state.randomBuffPopup = { text: "ERROR: DMG OVERFLOW", timer: 120 };
+          } else if (roll === 1) {
+            ep.part = {
+              ...ep.part,
+              effect: {
+                ...ep.part.effect,
+                speedMultiplier: (ep.part.effect.speedMultiplier || 1) * 1.4,
+              },
+            };
+            state.randomBuffPopup = {
+              text: "ERROR: SPEED OVERFLOW",
+              timer: 120,
+            };
+          } else {
+            ep.part = {
+              ...ep.part,
+              effect: {
+                ...ep.part.effect,
+                hpRegenPerSec: (ep.part.effect.hpRegenPerSec || 0) + 3,
+              },
+            };
+            state.randomBuffPopup = { text: "ERROR: REGEN LOOP", timer: 120 };
+          }
+        }
+        state.totalPartsCollected++;
+        state.peakPartsHeld = Math.max(
+          state.peakPartsHeld,
+          player.parts.length,
+        );
+        state.score += 50;
+        grantXP(state, 10);
+        spawnPickupFlash(state, fp.pos, fp.part.rarity);
+        state.soundEvents.push(`pickup_${fp.part.rarity}`);
+        state.floatingParts.splice(i, 1);
+      } else {
+        if (state.tick % 30 === 0) {
+          state.damageNumbers.push({
+            id: uid(),
+            pos: { x: player.pos.x, y: player.pos.y - 20 },
+            value: 0,
+            isCrit: false,
+            isHeal: false,
+            life: 60,
+            label: "FULL",
+          });
+        }
+      }
+    }
+  }
+  spawnFloatingParts(state);
+
+  // Meteor update
+  for (let mi = state.meteors.length - 1; mi >= 0; mi--) {
+    const meteor = state.meteors[mi];
+    if (meteor.lifespan !== undefined) {
+      meteor.lifespan--;
+      if (meteor.lifespan <= 0) {
+        state.meteors.splice(mi, 1);
+        continue;
+      }
+    }
+    meteor.pos.x += meteor.vel.x;
+    meteor.pos.y += meteor.vel.y;
+    meteor.rotation += meteor.rotationSpeed;
+
+    // Bounce off room walls
+    const room = state.rooms.find((r) => r.id === meteor.roomId);
+    if (room) {
+      if (meteor.pos.x - meteor.radius < room.rect.x) {
+        meteor.pos.x = room.rect.x + meteor.radius;
+        meteor.vel.x = Math.abs(meteor.vel.x);
+      } else if (meteor.pos.x + meteor.radius > room.rect.x + room.rect.w) {
+        meteor.pos.x = room.rect.x + room.rect.w - meteor.radius;
+        meteor.vel.x = -Math.abs(meteor.vel.x);
+      }
+      if (meteor.pos.y - meteor.radius < room.rect.y) {
+        meteor.pos.y = room.rect.y + meteor.radius;
+        meteor.vel.y = Math.abs(meteor.vel.y);
+      } else if (meteor.pos.y + meteor.radius > room.rect.y + room.rect.h) {
+        meteor.pos.y = room.rect.y + room.rect.h - meteor.radius;
+        meteor.vel.y = -Math.abs(meteor.vel.y);
+      }
+    }
+
+    // Damage player on contact
+    if (dist(player.pos, meteor.pos) < player.radius + meteor.radius) {
+      const meteorAttacker = { name: "a meteor" } as any;
+      applyDamage(state, player, meteorAttacker, 10);
+      const nx =
+        (player.pos.x - meteor.pos.x) / (dist(player.pos, meteor.pos) || 1);
+      const ny =
+        (player.pos.y - meteor.pos.y) / (dist(player.pos, meteor.pos) || 1);
+      player.vel.x += nx * 3;
+      player.vel.y += ny * 3;
+      {
+        const pvLen = Math.hypot(player.vel.x, player.vel.y);
+        if (pvLen > maxSpd) {
+          player.vel.x = (player.vel.x / pvLen) * maxSpd;
+          player.vel.y = (player.vel.y / pvLen) * maxSpd;
+        }
+      }
+      meteor.vel.x -= nx * 1;
+      meteor.vel.y -= ny * 1;
+      state.soundEvents.push("meteor_crash");
+    }
+
+    // Damage nearby enemies on contact
+    for (const e of state.enemies) {
+      if (e.isDead || (e.respawnTimer || 0) > 0) continue;
+      if (dist(e.pos, meteor.pos) < e.radius + meteor.radius) {
+        e.hp -= 5;
+        e.hitFlashTimer = 8;
+        const nd = dist(e.pos, meteor.pos) || 1;
+        const nx2 = (e.pos.x - meteor.pos.x) / nd;
+        const ny2 = (e.pos.y - meteor.pos.y) / nd;
+        e.vel.x += nx2 * 2;
+        e.vel.y += ny2 * 2;
+        capEnemyVel(e, 5.0); // prevent meteor from launching enemies
+        // Post-impulse position clamp
+        {
+          const eRoom = state.rooms.find(
+            (r) =>
+              e.pos.x >= r.rect.x &&
+              e.pos.x < r.rect.x + r.rect.w &&
+              e.pos.y >= r.rect.y &&
+              e.pos.y < r.rect.y + r.rect.h,
+          );
+          if (eRoom) {
+            e.pos.x = clamp(
+              e.pos.x,
+              eRoom.rect.x + e.radius + 10,
+              eRoom.rect.x + eRoom.rect.w - e.radius - 10,
+            );
+            e.pos.y = clamp(
+              e.pos.y,
+              eRoom.rect.y + e.radius + 10,
+              eRoom.rect.y + eRoom.rect.h - e.radius - 10,
+            );
+          } else {
+            e.pos.x = clamp(e.pos.x, 200, 5400);
+            e.pos.y = clamp(e.pos.y, 200, 4500);
+          }
+        }
+      }
+    }
+  }
+
+  // Enemy update
+  for (let i = state.enemies.length - 1; i >= 0; i--) {
+    const e = state.enemies[i];
+
+    // Handle respawn timer
+    if ((e.respawnTimer || 0) > 0) {
+      e.respawnTimer = (e.respawnTimer || 0) - 1;
+      // Update emote bubble during respawn
+      if (e.emoteBubble) {
+        e.emoteBubble.life--;
+        if (e.emoteBubble.life <= 0) e.emoteBubble = null;
+      }
+      if ((e.respawnTimer || 0) <= 0) {
+        // Respawn in home room
+        const homeRoom = state.rooms.find((r) => r.id === e.homeRoomId);
+        if (homeRoom) {
+          e.pos.x =
+            homeRoom.rect.x + 100 + Math.random() * (homeRoom.rect.w - 200);
+          e.pos.y =
+            homeRoom.rect.y + 100 + Math.random() * (homeRoom.rect.h - 200);
+          e.vel = { x: 0, y: 0 };
+          e.isDead = false;
+          e.hp = e.maxHp;
+          e.hitFlashTimer = 0;
+          e.lowHpEmoteFired = false;
+          e.fleeingPlayer = false;
+          e.fleeDuration = 0;
+        } else {
+          state.enemies.splice(i, 1);
+        }
+      }
+      continue;
+    }
+
+    if (e.isDead) {
+      state.enemies.splice(i, 1);
+      continue;
+    }
+    if (e.hitFlashTimer > 0) e.hitFlashTimer--;
+    if ((e.hpBarDisplayTimer ?? 0) > 0)
+      e.hpBarDisplayTimer = (e.hpBarDisplayTimer ?? 0) - 1;
+    if (e.emoteBubble) {
+      e.emoteBubble.life--;
+      if (e.emoteBubble.life <= 0) e.emoteBubble = null;
+    }
+    updateEnemy(state, e);
+    // Soft separation between enemies
+    for (let j = 0; j < state.enemies.length; j++) {
+      if (j === i) continue;
+      const other = state.enemies[j];
+      if (other.isDead || (other.respawnTimer ?? 0) > 0) continue;
+      const sdx = e.pos.x - other.pos.x;
+      const sdy = e.pos.y - other.pos.y;
+      const sep = Math.sqrt(sdx * sdx + sdy * sdy);
+      const minSep = e.radius + other.radius + 2;
+      if (sep < minSep && sep > 0.001) {
+        const nx = sdx / sep;
+        const ny = sdy / sep;
+        const push = (minSep - sep) * 0.15;
+        // Direct position correction instead of vel impulse to prevent
+        // velocity bursts on mini-bosses that integrate pos inside updateEnemy
+        e.pos.x += nx * push;
+        e.pos.y += ny * push;
+        e.pos.x = Math.max(200, Math.min(5400, e.pos.x));
+        e.pos.y = Math.max(200, Math.min(4500, e.pos.y));
+        other.pos.x -= nx * push;
+        other.pos.y -= ny * push;
+        other.pos.x = Math.max(200, Math.min(5400, other.pos.x));
+        other.pos.y = Math.max(200, Math.min(4500, other.pos.y));
+        // Wall-correct 'other' immediately so it doesn't carry embedded position to next frame
+        applyWallCollisions(other, state.corridors, state.bossRoomUnlocked);
+      }
+    }
+    // Junk pile collision for enemy
+    for (const pile of state.junkPiles) {
+      const epd = dist(e.pos, pile.pos);
+      const epMinD = e.radius + pile.radius;
+      if (epd < epMinD && epd > 0) {
+        const enx = (e.pos.x - pile.pos.x) / epd;
+        const eny = (e.pos.y - pile.pos.y) / epd;
+        e.pos.x = pile.pos.x + enx * epMinD;
+        e.pos.y = pile.pos.y + eny * epMinD;
+        const edot = e.vel.x * enx + e.vel.y * eny;
+        if (edot < 0) {
+          e.vel.x -= edot * enx;
+          e.vel.y -= edot * eny;
+        }
+      }
+    }
+
+    // Re-apply wall collisions after separation and junk pile pushes to prevent wall embedding
+    applyWallCollisions(e, state.corridors, state.bossRoomUnlocked);
+    updateOrbit(e, state.tick);
+
+    // Shard collision
+    for (let j = state.particles.length - 1; j >= 0; j--) {
+      const p = state.particles[j];
+      if (!p.isShard || !p.damage) continue;
+      if (dist(player.pos, p.pos) < player.radius + p.radius) {
+        applyDamage(state, player, e, p.damage);
+        state.particles.splice(j, 1);
+      }
+    }
+
+    // Enemy collision with player
+    const d = dist(player.pos, e.pos);
+    const minD = player.radius + e.radius;
+    if (d < minD) {
+      const overlap = minD - d;
+      const nx = (player.pos.x - e.pos.x) / (d || 1);
+      const ny = (player.pos.y - e.pos.y) / (d || 1);
+      player.pos.x += nx * overlap * 0.5;
+      player.pos.y += ny * overlap * 0.5;
+      e.pos.x -= nx * overlap * 0.5;
+      e.pos.y -= ny * overlap * 0.5;
+
+      const relSpd = Math.hypot(player.vel.x - e.vel.x, player.vel.y - e.vel.y);
+      const collDmg = Math.max(
+        5,
+        Math.round(relSpd * 2 + getEntityDamage(e) * 0.5),
+      );
+      const overclockMult =
+        state.activePowerUps.some((ap) => ap.type === "overclock") &&
+        (state.empPulseTimer || 0) <= 0
+          ? 2.5
+          : 1;
+      applyDamage(state, player, e, collDmg);
+      applyDamage(state, e, player, Math.round(collDmg * overclockMult));
+
+      // Ram mechanic: deal bonus damage on high-speed collision if enabled
+      if (
+        state.ramEnabled &&
+        relSpd > 2.5 &&
+        (state.ramCooldown || 0) <= 0 &&
+        player.parts.length > 0
+      ) {
+        const ramPart = player.parts[player.parts.length - 1];
+        const ramBonus =
+          (ramPart.part.effect.damageBonus ||
+            ramPart.part.effect.hpBonus ||
+            1) * 2;
+        applyDamage(state, e, player, ramBonus);
+        player.parts.pop();
+        state.ramCooldown = 180;
+        triggerScreenShake(state, 10, 15);
+        state.soundEvents.push("boost");
+        addKillFeed(state, "💥 RAM ATTACK!");
+      }
+
+      const bx = nx * 2;
+      const by = ny * 2;
+      player.vel.x += bx * 0.3;
+      player.vel.y += by * 0.3;
+      e.vel.x -= bx * 0.3;
+      e.vel.y -= by * 0.3;
+      capEnemyVel(e, 5.0); // prevent collision bounce from launching enemies
+
+      for (const ep of player.parts) {
+        if (ep.part.effect.damageAuraRadius) {
+          const auraR =
+            ep.part.effect.damageAuraRadius + (player.permAuraBonus || 0);
+          if (d < auraR) {
+            applyDamage(state, e, player, ep.part.effect.damageAuraDamage || 5);
+          }
+        }
+      }
+    }
+  }
+
+  // Check dangerZone cleared
+  for (const dzRoom of state.rooms) {
+    if (dzRoom.dangerZone && !dzRoom.dangerZoneCleared) {
+      const enemiesInRoom = state.enemies.filter(
+        (e) =>
+          !e.isDead && (e.respawnTimer || 0) <= 0 && e.homeRoomId === dzRoom.id,
+      ).length;
+      if (enemiesInRoom === 0 && state.tick > 300) {
+        dzRoom.dangerZoneCleared = true;
+        for (let bpi = 0; bpi < 2; bpi++) {
+          const ba = Math.random() * Math.PI * 2;
+          state.floatingParts.push({
+            id: uid(),
+            part: randomPartForBiome(dzRoom.biome),
+            pos: {
+              x: dzRoom.rect.x + 80 + Math.random() * (dzRoom.rect.w - 160),
+              y: dzRoom.rect.y + 80 + Math.random() * (dzRoom.rect.h - 160),
+            },
+            vel: { x: Math.cos(ba) * 1.5, y: Math.sin(ba) * 1.5 },
+            angle: 0,
+            bobOffset: 0,
+            respawnTimer: 0,
+          });
+        }
+        addKillFeed(state, "✅ DANGER ZONE cleared! Bonus loot dropped!");
+      }
+    }
+  }
+  // Spawn more enemies if needed (in random rooms)
+  const aliveEnemies = state.enemies.filter(
+    (e) => !e.isDead && (e.respawnTimer || 0) <= 0,
+  ).length;
+  if (aliveEnemies < MAX_ENEMIES && state.tick % 120 === 0) {
+    const room = state.rooms.filter((r) => !r.isBossRoom)[
+      Math.floor(Math.random() * (state.rooms.length - 1))
+    ];
+    if (room) {
+      const roomEnemyCount = state.enemies.filter(
+        (e) =>
+          !e.isDead &&
+          (e.respawnTimer || 0) <= 0 &&
+          e.pos.x >= room.rect.x &&
+          e.pos.x < room.rect.x + room.rect.w &&
+          e.pos.y >= room.rect.y &&
+          e.pos.y < room.rect.y + room.rect.h,
+      ).length;
+      if (roomEnemyCount < 3) spawnEnemyInRoom(state, room);
+    }
+  }
+
+  // Admiral spawn when boss room unlocked
+  state.admiralSpawnTimer--;
+  if (state.admiralSpawnTimer <= 0 && state.bossRoomUnlocked) {
+    state.admiralSpawnTimer = ADMIRAL_SPAWN_INTERVAL;
+    if (!state.enemies.some((e) => e.isBoss && !e.isDead)) {
+      spawnAdmiral(state);
+    }
+  }
+
+  // Kill feed
+  for (let i = state.killFeed.length - 1; i >= 0; i--) {
+    state.killFeed[i].life--;
+    if (state.killFeed[i].life <= 0) state.killFeed.splice(i, 1);
+  }
+
+  // Damage numbers
+  for (let i = state.damageNumbers.length - 1; i >= 0; i--) {
+    const dn = state.damageNumbers[i];
+    dn.pos.y -= 0.8;
+    dn.life--;
+    if (dn.life <= 0) state.damageNumbers.splice(i, 1);
+  }
+
+  // Particles
+  if (state.particles.length > 200)
+    state.particles.splice(0, state.particles.length - 200);
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const p = state.particles[i];
+    p.pos.x += p.vel.x;
+    p.pos.y += p.vel.y;
+    p.vel.x *= 0.92;
+    p.vel.y *= 0.92;
+    p.life--;
+    if (p.life <= 0) state.particles.splice(i, 1);
+  }
+
+  // Junk pile hit flash tick
+  for (const pile of state.junkPiles) {
+    if (pile.hitFlashTimer > 0) pile.hitFlashTimer--;
+  }
+
+  // Pickup flashes
+  for (let i = state.pickupFlashes.length - 1; i >= 0; i--) {
+    state.pickupFlashes[i].life--;
+    if (state.pickupFlashes[i].life <= 0) state.pickupFlashes.splice(i, 1);
+  }
+
+  if (state.tick % 60 === 0) state.score += 10;
+
+  // World event
+  state.eventTimer--;
+  if (state.eventTimer <= 0) {
+    state.eventTimer = 7200 + Math.floor(Math.random() * 3600);
+    const types = [
+      "meteor_shower",
+      "signal_burst",
+      "part_rain",
+      "garbage_ejection",
+      "scrap_storm",
+      "emp_pulse",
+      "wave_defense",
+    ] as const;
+    const t = types[Math.floor(Math.random() * types.length)];
+    state.worldEvent = {
+      type: t,
+      timer: 600,
+      active: true,
+      announcementLife: 180,
+      empFired: false,
+    };
+    const names: Record<string, string> = {
+      meteor_shower: "☄️ METEOR SHOWER incoming!",
+      signal_burst: "📡 SIGNAL BURST detected!",
+      part_rain: "⚙️ PART RAIN starting!",
+      garbage_ejection: "🗑️ GARBAGE EJECTION in progress!",
+      scrap_storm: "⚡ SCRAP STORM! Bonus loot incoming!",
+      emp_pulse: "⚡ EMP PULSE! Power-ups disrupted!",
+      wave_defense: "⚔ WAVE DEFENSE! Survive 3 waves!",
+    };
+    addKillFeed(state, names[t]);
+    if (t === "meteor_shower") {
+      const mRoom = getRoomAt(state.player.pos, state.rooms) || state.rooms[0];
+      for (let mi = 0; mi < 5; mi++) {
+        const side = mi % 4;
+        const pos: Vec2 =
+          side === 0
+            ? {
+                x: mRoom.rect.x,
+                y: mRoom.rect.y + Math.random() * mRoom.rect.h,
+              }
+            : side === 1
+              ? {
+                  x: mRoom.rect.x + mRoom.rect.w,
+                  y: mRoom.rect.y + Math.random() * mRoom.rect.h,
+                }
+              : side === 2
+                ? {
+                    x: mRoom.rect.x + Math.random() * mRoom.rect.w,
+                    y: mRoom.rect.y,
+                  }
+                : {
+                    x: mRoom.rect.x + Math.random() * mRoom.rect.w,
+                    y: mRoom.rect.y + mRoom.rect.h,
+                  };
+        const angle =
+          Math.atan2(
+            mRoom.rect.y + mRoom.rect.h / 2 - pos.y,
+            mRoom.rect.x + mRoom.rect.w / 2 - pos.x,
+          ) +
+          (Math.random() - 0.5) * 0.8;
+        const spd2 = 5 + Math.random() * 3;
+        const verts: { angle: number; r: number }[] = [];
+        for (let v = 0; v < 7; v++)
+          verts.push({
+            angle: (v / 7) * Math.PI * 2,
+            r: 14 + Math.random() * 6,
+          });
+        state.meteors.push({
+          id: uid(),
+          pos,
+          vel: { x: Math.cos(angle) * spd2, y: Math.sin(angle) * spd2 },
+          radius: 18,
+          rotation: 0,
+          rotationSpeed: (Math.random() - 0.5) * 0.15,
+          vertices: verts,
+          roomId: mRoom.id,
+          lifespan: 480,
+        });
+      }
+    }
+    if (t === "signal_burst") {
+      state.signalBurstTimer = 120;
+    }
+    if (t === "scrap_storm") {
+      const nonBossRooms = state.rooms.filter((r) => !r.isBossRoom);
+      const stormRoom =
+        nonBossRooms[Math.floor(Math.random() * nonBossRooms.length)];
+      if (stormRoom) {
+        const biomeNames: Record<string, string> = {
+          junk_belt: "JUNK BELT",
+          nebula: "NEBULA",
+          event_horizon: "EVENT HORIZON",
+          dead_ship: "DEAD SHIP",
+          crystal_field: "CRYSTAL FIELD",
+        };
+        state.worldEvent!.stormRoomId = stormRoom.id;
+        addKillFeed(
+          state,
+          `⚡ SCRAP STORM in ${biomeNames[stormRoom.biome] || stormRoom.biome}! Bonus loot!`,
+        );
+        const spawnCount = 6 + Math.floor(Math.random() * 3);
+        for (let sc = 0; sc < spawnCount; sc++) {
+          const da = Math.random() * Math.PI * 2;
+          state.floatingParts.push({
+            id: uid(),
+            part: randomPartForBiome(stormRoom.biome),
+            pos: {
+              x:
+                stormRoom.rect.x +
+                80 +
+                Math.random() * (stormRoom.rect.w - 160),
+              y:
+                stormRoom.rect.y +
+                80 +
+                Math.random() * (stormRoom.rect.h - 160),
+            },
+            vel: { x: Math.cos(da) * 0.8, y: Math.sin(da) * 0.8 },
+            angle: 0,
+            bobOffset: Math.random() * Math.PI * 2,
+            respawnTimer: 0,
+          });
+        }
+        state.soundEvents.push("pickup_uncommon");
+      }
+    }
+    if (t === "part_rain") {
+      for (let i = 0; i < 8; i++) {
+        const room =
+          state.rooms[Math.floor(Math.random() * state.rooms.length)];
+        state.floatingParts.push({
+          id: uid(),
+          part: randomPartForBiome("event_horizon"),
+          pos: {
+            x: room.rect.x + 30 + Math.random() * (room.rect.w - 60),
+            y: room.rect.y + 30,
+          },
+          vel: { x: (Math.random() - 0.5) * 1, y: 1.5 },
+          angle: 0,
+          bobOffset: 0,
+          respawnTimer: 0,
+        });
+      }
+    }
+    if (t === "garbage_ejection") {
+      for (let i = 0; i < 20; i++) {
+        const room =
+          state.rooms[Math.floor(Math.random() * state.rooms.length)];
+        state.floatingParts.push({
+          id: uid(),
+          part: randomPartForBiome("junk_belt"),
+          pos: {
+            x: room.rect.x + Math.random() * room.rect.w,
+            y: room.rect.y + Math.random() * room.rect.h,
+          },
+          vel: { x: (Math.random() - 0.5) * 2, y: (Math.random() - 0.5) * 2 },
+          angle: 0,
+          bobOffset: 0,
+          respawnTimer: 0,
+        });
+      }
+    }
+    if (t === "wave_defense") {
+      const playerRoom = state.rooms.find((r) => {
+        const rr = r.rect;
+        return (
+          state.player.pos.x >= rr.x &&
+          state.player.pos.x < rr.x + rr.w &&
+          state.player.pos.y >= rr.y &&
+          state.player.pos.y < rr.y + rr.h
+        );
+      });
+      if (playerRoom && !playerRoom.isBossRoom) {
+        state.waveDefenseActive = true;
+        state.waveDefenseWave = 1;
+        state.waveDefenseTimer = 1800;
+        state.waveDefenseRoomId = playerRoom.id;
+        // Spawn 5 enemies in the room
+        state.waveDefenseEnemiesRemaining = 0;
+        for (let wi = 0; wi < 5; wi++) {
+          spawnEnemyInRoom(state, playerRoom);
+          state.waveDefenseEnemiesRemaining++;
+        }
+        const biomeNames: Record<string, string> = {
+          junk_belt: "JUNK BELT",
+          nebula: "NEBULA",
+          event_horizon: "EVENT HORIZON",
+          dead_ship: "DEAD SHIP",
+          crystal_field: "CRYSTAL FIELD",
+        };
+        addKillFeed(
+          state,
+          `⚡ WAVE DEFENSE in ${biomeNames[playerRoom.biome] || playerRoom.biome}!`,
+        );
+        triggerScreenShake(state, 12, 20);
+        state.soundEvents.push("boss_nearby");
+      }
+    }
+  }
+  // Handle emp_pulse event trigger
+  if (
+    state.worldEvent?.type === "emp_pulse" &&
+    state.worldEvent.announcementLife > 0 &&
+    state.worldEvent.announcementLife <= 179 &&
+    !state.worldEvent.empFired
+  ) {
+    // One-shot trigger: find a room with enemies and apply effects
+    const roomsWithEnemies = state.rooms.filter(
+      (r) =>
+        !r.isBossRoom &&
+        state.enemies.some(
+          (e) =>
+            !e.isDead &&
+            (e.respawnTimer || 0) <= 0 &&
+            e.pos.x >= r.rect.x &&
+            e.pos.x < r.rect.x + r.rect.w &&
+            e.pos.y >= r.rect.y &&
+            e.pos.y < r.rect.y + r.rect.h,
+        ),
+    );
+    if (roomsWithEnemies.length > 0) {
+      const empRoom =
+        roomsWithEnemies[Math.floor(Math.random() * roomsWithEnemies.length)];
+      state.empPulseRoomId = empRoom.id;
+      state.empPulseTimer = 480;
+      state.worldEvent.empFired = true;
+      // Confuse enemies in that room for 180 ticks
+      for (const e of state.enemies) {
+        if (
+          !e.isDead &&
+          (e.respawnTimer || 0) <= 0 &&
+          e.aiState &&
+          e.pos.x >= empRoom.rect.x &&
+          e.pos.x < empRoom.rect.x + empRoom.rect.w &&
+          e.pos.y >= empRoom.rect.y &&
+          e.pos.y < empRoom.rect.y + empRoom.rect.h
+        ) {
+          e.aiState.mode = "confused";
+          e.aiState.confusedTimer = 180;
+        }
+      }
+      state.soundEvents.push("emp_trigger");
+      triggerScreenShake(state, 10, 20);
+    }
+  }
+  // Tick down emp pulse timer
+  if ((state.empPulseTimer || 0) > 0) state.empPulseTimer--;
+  // Ram cooldown
+  if ((state.ramCooldown || 0) > 0) state.ramCooldown--;
+  // Sprint 18 timers
+  if ((state.salvagerQueenCooldown || 0) > 0) state.salvagerQueenCooldown--;
+
+  // Wave defense tick
+  if (state.waveDefenseActive) {
+    state.waveDefenseTimer--;
+    const waveRoom = state.rooms.find((r) => r.id === state.waveDefenseRoomId);
+    // Count alive enemies in the wave room
+    const aliveInRoom = waveRoom
+      ? state.enemies.filter(
+          (e) =>
+            !e.isDead &&
+            (e.respawnTimer || 0) <= 0 &&
+            e.pos.x >= waveRoom.rect.x &&
+            e.pos.x < waveRoom.rect.x + waveRoom.rect.w &&
+            e.pos.y >= waveRoom.rect.y &&
+            e.pos.y < waveRoom.rect.y + waveRoom.rect.h,
+        ).length
+      : 0;
+    state.waveDefenseEnemiesRemaining = aliveInRoom;
+
+    if (aliveInRoom === 0 && waveRoom) {
+      if (state.waveDefenseWave < 3) {
+        // Advance wave
+        state.waveDefenseWave++;
+        const newCount = state.waveDefenseWave === 2 ? 6 : 7;
+        for (let wi = 0; wi < newCount; wi++) spawnEnemyInRoom(state, waveRoom);
+        state.waveDefenseEnemiesRemaining = newCount;
+        addKillFeed(state, `⚡ WAVE ${state.waveDefenseWave}/3 BEGINS!`);
+        state.soundEvents.push("boss_nearby");
+      } else {
+        // Wave 3 cleared!
+        state.waveDefenseActive = false;
+        state.worldEvent = null;
+        addKillFeed(state, "🏆 WAVE DEFENSE CLEARED! Rare loot incoming!");
+        // Spawn reward chest
+        if (waveRoom) {
+          const centerX = waveRoom.rect.x + waveRoom.rect.w / 2;
+          const centerY = waveRoom.rect.y + waveRoom.rect.h / 2;
+          state.waveRewardChest = {
+            pos: { x: centerX, y: centerY },
+            life: 600,
+          };
+          addKillFeed(state, "⚔ WAVES CLEARED! Loot incoming!");
+        }
+        if (waveRoom) {
+          for (let ri = 0; ri < 7; ri++) {
+            const rarity = ri < 2 ? "rare" : "uncommon";
+            const dp = randomPartForBiome(waveRoom.biome);
+            dp.rarity = rarity;
+            state.floatingParts.push({
+              id: uid(),
+              part: dp,
+              pos: {
+                x:
+                  waveRoom.rect.x +
+                  waveRoom.rect.w / 2 +
+                  (Math.random() - 0.5) * 200,
+                y:
+                  waveRoom.rect.y +
+                  waveRoom.rect.h / 2 +
+                  (Math.random() - 0.5) * 200,
+              },
+              vel: {
+                x: (Math.random() - 0.5) * 3,
+                y: (Math.random() - 0.5) * 3,
+              },
+              angle: 0,
+              bobOffset: 0,
+              respawnTimer: 0,
+            });
+          }
+        }
+        state.score += 500;
+        triggerScreenShake(state, 18, 25);
+        state.soundEvents.push("level_up");
+      }
+    } else if (state.waveDefenseTimer <= 0) {
+      state.waveDefenseActive = false;
+      state.worldEvent = null;
+      addKillFeed(state, "⏱ WAVE FAILED - better luck next time");
+    }
+  }
+
+  // Drifter spawn
+  if ((state.drifterCooldown || 0) > 0) state.drifterCooldown--;
+  if (
+    state.tick >= 7200 &&
+    !state.drifterAlive &&
+    (state.drifterCooldown || 0) <= 0
+  ) {
+    const playerRoom = state.rooms.find((r) => {
+      const rr = r.rect;
+      return (
+        state.player.pos.x >= rr.x &&
+        state.player.pos.x < rr.x + rr.w &&
+        state.player.pos.y >= rr.y &&
+        state.player.pos.y < rr.y + rr.h
+      );
+    });
+    const spawnableRooms = state.rooms.filter(
+      (r) => !r.isBossRoom && r.id !== "room_1_1" && r.id !== playerRoom?.id,
+    );
+    if (spawnableRooms.length > 0) {
+      const drifterRoom =
+        spawnableRooms[Math.floor(Math.random() * spawnableRooms.length)];
+      const drifter = makeEntity(
+        uid(),
+        "THE DRIFTER",
+        {
+          x: drifterRoom.rect.x + drifterRoom.rect.w / 2,
+          y: drifterRoom.rect.y + drifterRoom.rect.h / 2,
+        },
+        36,
+        350,
+        false,
+      );
+      drifter.enemyType = "drifter";
+      drifter.isMiniBoss = true;
+      drifter.homeRoomId = drifterRoom.id;
+      drifter.drifterAbsorbCount = 0;
+      drifter.drifterRoomChangeTimer = 600;
+      drifter.aiState = {
+        mode: "drift",
+        patrolTimer: 0,
+        confusedTimer: 0,
+        teleportTimer: 0,
+        teleportConfused: 0,
+      };
+      state.enemies.push(drifter);
+      state.drifterAlive = true;
+      addKillFeed(state, "⚠ THE DRIFTER has entered the map!");
+      state.soundEvents.push("boss_nearby");
+    }
+  }
+  if (state.playerEmote) {
+    state.playerEmote.life--;
+    if (state.playerEmote.life <= 0) state.playerEmote = null;
+  }
+  // Sprint 26: Combo timer tick
+  if (state.comboTimer > 0) {
+    state.comboTimer--;
+    if (state.comboTimer === 0 && state.comboCount > 0) {
+      state.soundEvents.push("combo_end");
+      state.comboCount = 0;
+      state.comboEndFlash = { life: 60 };
+    }
+  }
+  if (state.comboEndFlash && state.comboEndFlash.life > 0) {
+    state.comboEndFlash.life--;
+    if (state.comboEndFlash.life <= 0) state.comboEndFlash = null;
+  }
+
+  // Sprint 26: Rival taunt emote (near player, more parts, HP > 50%)
+  for (const rival of state.enemies) {
+    if (
+      !rival.rivalPersonality ||
+      rival.isDead ||
+      (rival.respawnTimer || 0) > 0
+    )
+      continue;
+    if ((rival.territorialEmoteCooldown || 0) <= 0) {
+      const dToPlayer = dist(rival.pos, state.player.pos);
+      if (
+        dToPlayer < 200 &&
+        rival.parts.length > state.player.parts.length &&
+        rival.hp > rival.maxHp * 0.5
+      ) {
+        rival.emoteBubble = {
+          text: rivalPhrase(RIVAL_TAUNT, rival.rivalPersonality),
+          life: 90,
+          maxLife: 90,
+        };
+        rival.territorialEmoteCooldown = 600;
+      }
+    }
+  }
+
+  // Tick down rival territorial and flee cooldowns
+  for (const e of state.enemies) {
+    if ((e.territorialEmoteCooldown || 0) > 0)
+      e.territorialEmoteCooldown = (e.territorialEmoteCooldown || 0) - 1;
+    if ((e.fleeDuration || 0) > 0) {
+      e.fleeDuration = (e.fleeDuration || 0) - 1;
+      if ((e.fleeDuration || 0) <= 0) e.fleeingPlayer = false;
+    }
+  }
+  // Tick down randomBuffPopup
+  if (state.randomBuffPopup) {
+    state.randomBuffPopup.timer--;
+    if (state.randomBuffPopup.timer <= 0) state.randomBuffPopup = null;
+  }
+  // Tick down signal burst
+  if ((state.signalBurstTimer || 0) > 0) state.signalBurstTimer--;
+
+  if (state.worldEvent) {
+    state.worldEvent.timer--;
+    if (state.worldEvent.announcementLife > 0)
+      state.worldEvent.announcementLife--;
+    // Extended scrap storm loot at timer 400 and 200
+    if (
+      state.worldEvent.type === "scrap_storm" &&
+      state.worldEvent.stormRoomId &&
+      (state.worldEvent.timer === 400 || state.worldEvent.timer === 200)
+    ) {
+      const sRoom = state.rooms.find(
+        (r) => r.id === state.worldEvent!.stormRoomId,
+      );
+      if (sRoom) {
+        const bonusCount = 1 + Math.floor(Math.random() * 2);
+        for (let bi = 0; bi < bonusCount; bi++) {
+          const ba = Math.random() * Math.PI * 2;
+          state.floatingParts.push({
+            id: uid(),
+            part: randomPartForBiome(sRoom.biome),
+            pos: {
+              x: sRoom.rect.x + 80 + Math.random() * (sRoom.rect.w - 160),
+              y: sRoom.rect.y + 80 + Math.random() * (sRoom.rect.h - 160),
+            },
+            vel: { x: Math.cos(ba) * 0.6, y: Math.sin(ba) * 0.6 },
+            angle: 0,
+            bobOffset: Math.random() * Math.PI * 2,
+            respawnTimer: 0,
+          });
+        }
+      }
+    }
+    if (state.worldEvent.timer <= 0) state.worldEvent = null;
+  }
+
+  // Skip gameplay updates if player already dead
+  if (player.isDead) return;
+
+  // Player death
+  if (player.hp <= 0 && !player.isDead) {
+    player.isDead = true;
+    player.hp = 0;
+    state.causeOfDeath = state.lastDamageSource;
+    // Rival taunt when killing player
+    const playerKiller = state.enemies.find(
+      (e) =>
+        !e.isDead &&
+        (e.rivalPersonality || e.enemyType) &&
+        (e.name === state.lastDamageSource ||
+          e.rivalPersonality === state.lastDamageSource ||
+          e.enemyType === state.lastDamageSource),
+    );
+    if (playerKiller?.rivalPersonality) {
+      const tauntMap: Record<string, string> = {
+        magnetic: "got ya~ 💫",
+        zippy: "too slow!! 💨",
+        tanky: "CRUSHED IT 💪",
+        teleporter: "u/m@dn3ss 👾",
+        smallhunter: "heh. easy.",
+        aggressive: "REKT!!!! 🔥",
+        jammer: "⚡ ZAPPED ⚡",
+      };
+      playerKiller.emoteBubble = {
+        text: tauntMap[playerKiller.rivalPersonality] || "bye bye~ ✌",
+        life: 120,
+        maxLife: 120,
+      };
+    }
+    spawnDeathParticles(state, player);
+    state.launchedParts = [];
+    triggerScreenShake(state, 22, 40);
+    state.soundEvents.push("player_death");
+    setTimeout(() => {
+      state.over = true;
+      // Award credits and persist
+      let save = loadSave();
+      save = awardRunCredits(state.score, save);
+      const newUnlocks = computeUnlocks(
+        state.score,
+        save.unlockedSkins,
+        save.purchasedSkins,
+      );
+      save.unlockedSkins = newUnlocks;
+      writeSave(save);
+    }, 1800);
+  }
+
+  // Boss nearby warning
+  const boss = state.enemies.find((e) => e.isBoss && !e.isDead);
+  if (boss && state.tick % 180 === 0) {
+    const d = dist(player.pos, boss.pos);
+    if (d < 800) state.soundEvents.push("boss_nearby");
+  }
+}
+
+function updateLeech(state: GameState, e: Entity) {
+  const player = state.player;
+  const spd = 1.2 * 0.8;
+  const EMIN_X = 200;
+  const EMIN_Y = 200;
+  const EMAX_X = 200 + 4 * 1350 - e.radius;
+  const EMAX_Y = 200 + 3 * 1500 - e.radius;
+
+  function leechIntegratePos() {
+    capEnemyVel(e, 3.0);
+    const nlx = e.pos.x + e.vel.x;
+    const clx = clamp(nlx, EMIN_X, EMAX_X);
+    if (clx !== nlx) e.vel.x = 0;
+    e.pos.x = clx;
+    const nly = e.pos.y + e.vel.y;
+    const cly = clamp(nly, EMIN_Y, EMAX_Y);
+    if (cly !== nly) e.vel.y = 0;
+    e.pos.y = cly;
+    applyWallCollisions(e, state.corridors, state.bossRoomUnlocked);
+  }
+
+  // Tick down cooldown
+  if ((e.leechCooldown || 0) > 0) e.leechCooldown = (e.leechCooldown || 0) - 1;
+
+  // Part steal: if within range, player has parts, and cooldown expired
+  const d = dist(e.pos, player.pos);
+  if (d < 40 && player.parts.length > 0 && (e.leechCooldown || 0) <= 0) {
+    const stolen = player.parts.pop();
+    if (stolen) {
+      state.floatingParts.push({
+        id: uid(),
+        part: stolen.part,
+        pos: {
+          x: e.pos.x + (Math.random() - 0.5) * 20,
+          y: e.pos.y + (Math.random() - 0.5) * 20,
+        },
+        vel: { x: (Math.random() - 0.5) * 3, y: (Math.random() - 0.5) * 3 },
+        angle: Math.random() * Math.PI * 2,
+        bobOffset: Math.random() * Math.PI * 2,
+        respawnTimer: 0,
+      });
+      e.leechCooldown = 300;
+      e.leechFlee = 120;
+      state.soundEvents.push("pickup_common");
+      triggerScreenShake(state, 4, 8);
+    }
+    // Damp, cap, and ALWAYS integrate position (never skip on steal frame)
+    e.vel.x *= 0.88;
+    e.vel.y *= 0.88;
+    leechIntegratePos();
+    return;
+  }
+
+  // Flee or patrol -- mutually exclusive to prevent double-impulse
+  if ((e.leechFlee || 0) > 0) {
+    e.leechFlee = (e.leechFlee || 0) - 1;
+    // Flee from player
+    const fdx = e.pos.x - player.pos.x;
+    const fdy = e.pos.y - player.pos.y;
+    const fdlen = Math.hypot(fdx, fdy) || 1;
+    e.vel.x += (fdx / fdlen) * spd * 0.2;
+    e.vel.y += (fdy / fdlen) * spd * 0.2;
+    e.angle = Math.atan2(e.vel.y, e.vel.x);
+    e.vel.x *= 0.88;
+    e.vel.y *= 0.88;
+  } else {
+    // Patrol AI: drift toward player slowly
+    if (d > 10) {
+      const pdx = player.pos.x - e.pos.x;
+      const pdy = player.pos.y - e.pos.y;
+      const pdlen = Math.hypot(pdx, pdy) || 1;
+      e.vel.x += (pdx / pdlen) * spd * 0.06;
+      e.vel.y += (pdy / pdlen) * spd * 0.06;
+    }
+    e.angle = Math.atan2(e.vel.y, e.vel.x);
+    e.vel.x *= 0.88;
+    e.vel.y *= 0.88;
+  }
+
+  leechIntegratePos();
+}
+
+function updateEnemy(state: GameState, e: Entity) {
+  if (!e.aiState) return;
+  if (e.enemyType === "swarm") {
+    updateSwarm(state, e);
+    return;
+  }
+  if (e.enemyType === "leech") {
+    updateLeech(state, e);
+    return;
+  }
+  if (e.enemyType === "spiker") {
+    updateSpiker(state, e);
+    return;
+  }
+  const ai = e.aiState;
+  const player = state.player;
+  const baseSpd =
+    e.enemyType === "bigrock_steve"
+      ? 0.15
+      : e.enemyType === "admiral"
+        ? e.phase2
+          ? 0.9
+          : 0.6
+        : e.enemyType === "glitch"
+          ? 0.95
+          : 0.8;
+
+  // Rival personality speed modifiers
+  const speedMod =
+    e.rivalPersonality === "zippy"
+      ? 1.8
+      : e.rivalPersonality === "tanky"
+        ? 1.1
+        : 1.0;
+  const spd =
+    baseSpd * speedMod * (e.rivalPersonality ? e.speedScale || 1.0 : 1.0);
+
+  if (ai.mode === "patrol") {
+    ai.patrolTimer--;
+    if (ai.patrolTimer <= 0) {
+      ai.patrolTimer = 180 + Math.floor(Math.random() * 120);
+      ai.flankAngle = (ai.flankAngle || 0) + (Math.random() - 0.5) * Math.PI;
+      const flankDist = 200;
+      ai.targetPos = {
+        x: player.pos.x + Math.cos(ai.flankAngle) * flankDist,
+        y: player.pos.y + Math.sin(ai.flankAngle) * flankDist,
+      };
+    }
+    const d = dist(e.pos, player.pos);
+    const detMult = player.parts.reduce(
+      (m, ep) => m * (ep.part.effect.detectionRadiusMultiplier || 1),
+      1,
+    );
+    const aggroRange = 350 * detMult;
+    if (d < aggroRange && e.rivalPersonality !== "zippy") {
+      const dx = player.pos.x - e.pos.x;
+      const dy = player.pos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy);
+      e.vel.x += (dx / dlen) * spd * 0.15;
+      e.vel.y += (dy / dlen) * spd * 0.15;
+    } else if (ai.targetPos) {
+      const dx = ai.targetPos.x - e.pos.x;
+      const dy = ai.targetPos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy);
+      if (dlen > 10) {
+        e.vel.x += (dx / dlen) * spd * 0.06;
+        e.vel.y += (dy / dlen) * spd * 0.06;
+      }
+    }
+    e.angle = Math.atan2(e.vel.y, e.vel.x);
+  } else if (ai.mode === "confused") {
+    if (ai.isCharging) {
+      const dx = player.pos.x - e.pos.x;
+      const dy = player.pos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy);
+      e.vel.x += (dx / dlen) * spd * 0.3125;
+      e.vel.y += (dy / dlen) * spd * 0.3125;
+      e.angle = Math.atan2(dy, dx);
+      ai.confusedTimer--;
+      if (ai.confusedTimer <= 0) {
+        ai.isCharging = false;
+        ai.confusedTimer = 90 + Math.floor(Math.random() * 120);
+      }
+    } else {
+      ai.chargeTimer = (ai.chargeTimer || 0) - 1;
+      if ((ai.chargeTimer || 0) <= 0) {
+        ai.isCharging = true;
+        ai.confusedTimer = 60;
+        ai.chargeTimer = 150 + Math.floor(Math.random() * 150);
+        state.soundEvents.push("charge_start");
+      }
+      ai.confusedTimer--;
+      if (ai.confusedTimer <= 0) {
+        ai.confusedTimer = 90 + Math.floor(Math.random() * 120);
+        const confDetMult = player.parts.reduce(
+          (m, ep) => m * (ep.part.effect.detectionRadiusMultiplier || 1),
+          1,
+        );
+        const confAggroRange = 400 * confDetMult;
+        if (dist(e.pos, player.pos) < confAggroRange && Math.random() < 0.5) {
+          ai.targetPos = {
+            x: e.pos.x + (e.pos.x - player.pos.x),
+            y: e.pos.y + (e.pos.y - player.pos.y),
+          };
+        } else if (Math.random() < 0.3) {
+          ai.targetPos = {
+            x: e.pos.x + (e.pos.x - player.pos.x),
+            y: e.pos.y + (e.pos.y - player.pos.y),
+          };
+        } else {
+          // Clamp to valid room area to prevent driving into void space
+          const CONF_X_MIN = 250;
+          const CONF_X_MAX = 200 + 4 * 1350 - 150;
+          const CONF_Y_MIN = 250;
+          const CONF_Y_MAX = 200 + 3 * 1500 - 150;
+          ai.targetPos = {
+            x: CONF_X_MIN + Math.random() * (CONF_X_MAX - CONF_X_MIN),
+            y: CONF_Y_MIN + Math.random() * (CONF_Y_MAX - CONF_Y_MIN),
+          };
+        }
+      }
+      if (ai.targetPos) {
+        const dx = ai.targetPos.x - e.pos.x;
+        const dy = ai.targetPos.y - e.pos.y;
+        const dlen = Math.hypot(dx, dy);
+        if (dlen > 10) {
+          e.vel.x += (dx / dlen) * spd * 0.08;
+          e.vel.y += (dy / dlen) * spd * 0.08;
+        }
+      }
+      e.angle = Math.atan2(e.vel.y, e.vel.x);
+    }
+  } else if (ai.mode === "drift") {
+    const driftDetMult = player.parts.reduce(
+      (m, ep) => m * (ep.part.effect.detectionRadiusMultiplier || 1),
+      1,
+    );
+    if (state.tick % 300 === 0) {
+      e.vel.x += (Math.random() - 0.5) * 0.5;
+      e.vel.y += (Math.random() - 0.5) * 0.5;
+    }
+    const d = dist(e.pos, player.pos);
+    if (d < 200 * driftDetMult) {
+      const dx = player.pos.x - e.pos.x;
+      const dy = player.pos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy);
+      e.vel.x += (dx / dlen) * 0.05;
+      e.vel.y += (dy / dlen) * 0.05;
+    }
+    e.angle = Math.atan2(e.vel.y, e.vel.x);
+  } else if (ai.mode === "teleport") {
+    if ((e as any).teleportStun > 0) (e as any).teleportStun--;
+    if ((e.teleportWarning || 0) > 0)
+      e.teleportWarning = (e.teleportWarning || 0) - 1;
+    ai.teleportTimer--;
+    if (ai.teleportTimer === 50) {
+      e.teleportWarning = 50;
+    }
+    if (ai.teleportConfused > 0) {
+      ai.teleportConfused--;
+      e.angle += 0.2;
+    } else {
+      if (!((e as any).teleportStun > 0)) {
+        const dx = player.pos.x - e.pos.x;
+        const dy = player.pos.y - e.pos.y;
+        const dlen = Math.hypot(dx, dy);
+        e.vel.x += (dx / dlen) * spd * 0.15;
+        e.vel.y += (dy / dlen) * spd * 0.15;
+        e.angle = Math.atan2(dy, dx);
+      }
+    }
+    const teleportInterval = e.rivalPersonality === "teleporter" ? 150 : 180;
+    if (ai.teleportTimer <= 0) {
+      ai.teleportTimer = teleportInterval;
+      ai.teleportConfused = 30;
+      const a = Math.random() * Math.PI * 2;
+      e.pos.x = player.pos.x + Math.cos(a) * (100 + Math.random() * 50);
+      e.pos.y = player.pos.y + Math.sin(a) * (100 + Math.random() * 50);
+      // Clamp teleport to current player's room bounds
+      const teleportRoom = state.rooms.find((r) => {
+        const rr = r.rect;
+        return (
+          player.pos.x >= rr.x &&
+          player.pos.x < rr.x + rr.w &&
+          player.pos.y >= rr.y &&
+          player.pos.y < rr.y + rr.h
+        );
+      });
+      if (teleportRoom) {
+        const tr = teleportRoom.rect;
+        e.pos.x = clamp(
+          e.pos.x,
+          tr.x + e.radius + 30,
+          tr.x + tr.w - e.radius - 30,
+        );
+        e.pos.y = clamp(
+          e.pos.y,
+          tr.y + e.radius + 30,
+          tr.y + tr.h - e.radius - 30,
+        );
+      } else {
+        e.pos.x = clamp(e.pos.x, ROOM_MARGIN_X + 50, WORLD_SIZE - 50);
+        e.pos.y = clamp(e.pos.y, ROOM_MARGIN_Y + 50, WORLD_SIZE - 50);
+      }
+      e.vel = { x: 0, y: 0 };
+      (e as any).teleportStun = 20;
+      for (let i = 0; i < 8; i++) {
+        const pa = Math.random() * Math.PI * 2;
+        state.particles.push({
+          id: String(++idCounter),
+          pos: { ...e.pos },
+          vel: { x: Math.cos(pa) * 3, y: Math.sin(pa) * 3 },
+          radius: 5,
+          color: "#ff00ff",
+          life: 40,
+          maxLife: 40,
+        });
+      }
+    }
+  } else if (ai.mode === "boss") {
+    const dx = player.pos.x - e.pos.x;
+    const dy = player.pos.y - e.pos.y;
+    const dlen = Math.hypot(dx, dy);
+    const wasPhase2 = e.phase2;
+    e.phase2 = e.hp < e.maxHp * 0.5;
+
+    // Phase 3 trigger at 25% HP
+    if (e.hp < e.maxHp * 0.25 && !e.phase3) {
+      e.phase3 = true;
+      addKillFeed(state, "💀 THE ADMIRAL ENTERS PHASE 3!");
+      triggerScreenShake(state, 20, 30);
+      state.soundEvents.push("boss_nearby");
+      for (let sw = 0; sw < 3; sw++) {
+        const swAngle = (sw / 3) * Math.PI * 2;
+        const swarm = makeEntity(
+          uid(),
+          "Swarm Drone",
+          {
+            x: e.pos.x + Math.cos(swAngle) * 80,
+            y: e.pos.y + Math.sin(swAngle) * 80,
+          },
+          12,
+          25,
+          false,
+        );
+        swarm.enemyType = "swarm";
+        swarm.swarmOrbitAngle = swAngle;
+        swarm.swarmBurstTimer = 60 + sw * 20;
+        swarm.swarmIsBursting = false;
+        swarm.aiState = {
+          mode: "swarm",
+          patrolTimer: 0,
+          confusedTimer: 0,
+          teleportTimer: 0,
+          teleportConfused: 0,
+        };
+        state.enemies.push(swarm);
+      }
+    }
+
+    if (e.phase2) {
+      e.vel.x += (dx / dlen) * spd * 0.09;
+      e.vel.y += (dy / dlen) * spd * 0.09;
+      ai.shardTimer = (ai.shardTimer || 0) - 1;
+      if ((ai.shardTimer || 0) <= 0) {
+        if (e.phase3) {
+          ai.shardTimer = 36;
+          for (let si = 0; si < 6; si++) {
+            const spreadAngle = Math.atan2(dy, dx) + (si / 6) * Math.PI * 2;
+            state.particles.push({
+              id: String(++idCounter),
+              pos: { x: e.pos.x, y: e.pos.y },
+              vel: {
+                x: Math.cos(spreadAngle) * 6,
+                y: Math.sin(spreadAngle) * 6,
+              },
+              radius: 7,
+              color: "#ff2200",
+              life: 90,
+              maxLife: 90,
+              isShard: true,
+              damage: 18,
+            });
+          }
+        } else {
+          ai.shardTimer = 70;
+          for (let si = -1; si <= 1; si++) {
+            const spreadAngle = Math.atan2(dy, dx) + si * 0.3;
+            state.particles.push({
+              id: String(++idCounter),
+              pos: { x: e.pos.x, y: e.pos.y },
+              vel: {
+                x: Math.cos(spreadAngle) * 5.5,
+                y: Math.sin(spreadAngle) * 5.5,
+              },
+              radius: 6,
+              color: "#ff4444",
+              life: 80,
+              maxLife: 80,
+              isShard: true,
+              damage: 12,
+            });
+          }
+        }
+        state.soundEvents.push("boss_shard");
+      }
+      if (!wasPhase2) {
+        addKillFeed(state, "⚡ THE ADMIRAL enters Phase 2!");
+        triggerScreenShake(state, 16, 20);
+      }
+    } else {
+      e.vel.x += (dx / dlen) * spd * 0.06;
+      e.vel.y += (dy / dlen) * spd * 0.06;
+    }
+    e.angle = Math.atan2(dy, dx);
+  }
+
+  // Rival personality overrides
+
+  // Mini-boss: The Drifter
+  if (e.isMiniBoss && e.enemyType === "drifter") {
+    // Sprint 19: handle warp countdown
+    if (e.drifterWarping && (e.drifterWarpTimer || 0) > 0) {
+      e.drifterWarpTimer = (e.drifterWarpTimer || 0) - 1;
+      if (e.drifterWarpTimer <= 0 && e.drifterWarpTarget) {
+        e.pos.x = e.drifterWarpTarget.x;
+        e.pos.y = e.drifterWarpTarget.y;
+        e.vel = { x: 0, y: 0 };
+        e.drifterWarping = false;
+        e.drifterWarpTarget = undefined;
+      }
+      return;
+    }
+    const ddx = state.player.pos.x - e.pos.x;
+    const ddy = state.player.pos.y - e.pos.y;
+    const ddlen = Math.hypot(ddx, ddy) || 1;
+    // Slow drift toward player
+    e.vel.x += (ddx / ddlen) * 0.4 * 0.06;
+    e.vel.y += (ddy / ddlen) * 0.4 * 0.06;
+    e.angle = Math.atan2(ddy, ddx);
+    // Room change timer
+    e.drifterRoomChangeTimer = (e.drifterRoomChangeTimer || 600) - 1;
+    if (e.drifterRoomChangeTimer <= 0) {
+      e.drifterRoomChangeTimer = 600;
+      const nonBossRooms = state.rooms.filter(
+        (r) => !r.isBossRoom && r.id !== "room_1_1",
+      );
+      if (nonBossRooms.length > 0) {
+        const newRoom =
+          nonBossRooms[Math.floor(Math.random() * nonBossRooms.length)];
+        e.homeRoomId = newRoom.id;
+        // Sprint 19: smooth warp instead of instant teleport
+        e.drifterWarping = true;
+        e.drifterWarpTimer = 40;
+        e.drifterWarpTarget = {
+          x: newRoom.rect.x + newRoom.rect.w / 2,
+          y: newRoom.rect.y + newRoom.rect.h / 2,
+        };
+        addKillFeed(state, "THE DRIFTER warps...");
+      }
+    }
+    // Absorb nearby floating parts every 60 ticks
+    if (state.tick % 60 === 0) {
+      for (let fpi = state.floatingParts.length - 1; fpi >= 0; fpi--) {
+        const fp = state.floatingParts[fpi];
+        if (Math.hypot(fp.pos.x - e.pos.x, fp.pos.y - e.pos.y) < 200) {
+          state.floatingParts.splice(fpi, 1);
+          e.drifterAbsorbCount = (e.drifterAbsorbCount || 0) + 1;
+          for (let pi = 0; pi < 5; pi++) {
+            const pa = Math.random() * Math.PI * 2;
+            state.particles.push({
+              id: uid(),
+              pos: { ...e.pos },
+              vel: { x: Math.cos(pa) * 2, y: Math.sin(pa) * 2 },
+              radius: 4,
+              color: "#22ddcc",
+              life: 30,
+              maxLife: 30,
+            });
+          }
+          break;
+        }
+      }
+    }
+    capEnemyVel(e, 3.5);
+    e.vel.x *= 0.9;
+    e.vel.y *= 0.9;
+    e.pos.x = clamp(
+      e.pos.x + e.vel.x,
+      e.radius + ROOM_MARGIN_X,
+      WORLD_SIZE -
+        e.radius -
+        (WORLD_SIZE - (ROOM_MARGIN_X + ROOM_COLS * ROOM_W)),
+    );
+    e.pos.y = clamp(
+      e.pos.y + e.vel.y,
+      e.radius + ROOM_MARGIN_Y,
+      WORLD_SIZE -
+        e.radius -
+        (WORLD_SIZE - (ROOM_MARGIN_Y + ROOM_ROWS * ROOM_H)),
+    );
+    applyWallCollisions(e, state.corridors, state.bossRoomUnlocked);
+    return;
+  }
+
+  // Mini-boss: Salvager Queen
+  if (e.isMiniBoss) {
+    const sqDx = state.player.pos.x - e.pos.x;
+    const sqDy = state.player.pos.y - e.pos.y;
+    const sqDlen = Math.hypot(sqDx, sqDy) || 1;
+    const wasPhase2SQ = e.phase2;
+    e.phase2 = e.hp < e.maxHp * 0.5;
+    if (e.phase2 && !wasPhase2SQ) {
+      e.phase2 = true;
+      addKillFeed(state, "u26A1 SALVAGER QUEEN enters Rage Mode!");
+      triggerScreenShake(state, 12, 18);
+      // phase2 color change handled in renderer
+      const sqRoomForLeech = state.rooms.find((r) => r.id === e.homeRoomId);
+      if (sqRoomForLeech) {
+        for (let li = 0; li < 2; li++) {
+          const lPos: Vec2 = {
+            x:
+              sqRoomForLeech.rect.x +
+              100 +
+              Math.random() * (sqRoomForLeech.rect.w - 200),
+            y:
+              sqRoomForLeech.rect.y +
+              100 +
+              Math.random() * (sqRoomForLeech.rect.h - 200),
+          };
+          const leechSpawn = makeEntity(uid(), "Leech", lPos, 14, 50, false);
+          leechSpawn.enemyType = "leech";
+          leechSpawn.homeRoomId = sqRoomForLeech.id;
+          leechSpawn.aiState = {
+            mode: "leech",
+            patrolTimer: 0,
+            confusedTimer: 0,
+            teleportTimer: 0,
+            teleportConfused: 0,
+          };
+          state.enemies.push(leechSpawn);
+        }
+      }
+    }
+    const sqMoveSpd = e.phase2 ? 0.55 * 1.4 : 0.55;
+    e.vel.x += (sqDx / sqDlen) * sqMoveSpd * 0.07;
+    e.vel.y += (sqDy / sqDlen) * sqMoveSpd * 0.07;
+    e.angle = Math.atan2(sqDy, sqDx);
+    if (!e.aiState) {
+      e.aiState = {
+        mode: "boss",
+        patrolTimer: 0,
+        confusedTimer: 0,
+        teleportTimer: 0,
+        teleportConfused: 0,
+        shardTimer: 0,
+      };
+    }
+    const sqShardInterval = e.phase2 ? 60 : 90;
+    const sqShardCount = e.phase2 ? 4 : 2;
+    e.aiState.shardTimer = (e.aiState.shardTimer || 0) - 1;
+    if ((e.aiState.shardTimer || 0) <= 0) {
+      e.aiState.shardTimer = sqShardInterval;
+      const baseAngle = Math.atan2(sqDy, sqDx);
+      for (let si = 0; si < sqShardCount; si++) {
+        const sAngle = e.phase2
+          ? (Math.PI * 2 * si) / sqShardCount
+          : baseAngle + (si - (sqShardCount - 1) / 2) * 0.45;
+        state.particles.push({
+          id: uid(),
+          pos: { x: e.pos.x, y: e.pos.y },
+          vel: { x: Math.cos(sAngle) * 4.5, y: Math.sin(sAngle) * 4.5 },
+          radius: 6,
+          color: "#ff8800",
+          life: 70,
+          maxLife: 70,
+          isShard: true,
+          damage: 12,
+        });
+      }
+    }
+    if (state.dailyChallenge?.id === "speed_demon") {
+      e.vel.x *= 1.4;
+      e.vel.y *= 1.4;
+    }
+    capEnemyVel(e, 3.5);
+    e.vel.x *= 0.9;
+    e.vel.y *= 0.9;
+    e.pos.x = clamp(
+      e.pos.x + e.vel.x,
+      e.radius + ROOM_MARGIN_X,
+      WORLD_SIZE -
+        e.radius -
+        (WORLD_SIZE - (ROOM_MARGIN_X + ROOM_COLS * ROOM_W)),
+    );
+    e.pos.y = clamp(
+      e.pos.y + e.vel.y,
+      e.radius + ROOM_MARGIN_Y,
+      WORLD_SIZE -
+        e.radius -
+        (WORLD_SIZE - (ROOM_MARGIN_Y + ROOM_ROWS * ROOM_H)),
+    );
+    applyWallCollisions(e, state.corridors, state.bossRoomUnlocked);
+    return;
+  }
+  if (e.rivalPersonality && (!e.aiState || e.aiState.mode === "patrol")) {
+    applyRivalBehavior(state, e, spd);
+  }
+
+  // Cap enemy speed to prevent teleporting from velocity buildup
+  const speedDemonMult = state.dailyChallenge?.id === "speed_demon" ? 1.4 : 1.0;
+  const maxEnemySpeed = e.rivalPersonality ? 4.0 : 3.0;
+  capEnemyVel(e, maxEnemySpeed * speedDemonMult);
+  e.vel.x *= 0.9;
+  e.vel.y *= 0.9;
+  // Zero out velocity in the clamped direction to prevent buildup against walls
+  const newEx = e.pos.x + e.vel.x;
+  const minEx = e.radius + ROOM_MARGIN_X;
+  const maxEx = ROOM_MARGIN_X + ROOM_COLS * ROOM_W - e.radius;
+  const clampedEx = clamp(newEx, minEx, maxEx);
+  if (clampedEx !== newEx) e.vel.x = 0;
+  e.pos.x = clampedEx;
+  const newEy = e.pos.y + e.vel.y;
+  const minEy = e.radius + ROOM_MARGIN_Y;
+  const maxEy = ROOM_MARGIN_Y + ROOM_ROWS * ROOM_H - e.radius;
+  const clampedEy = clamp(newEy, minEy, maxEy);
+  if (clampedEy !== newEy) e.vel.y = 0;
+  e.pos.y = clampedEy;
+
+  // Wall collision for enemies
+  applyWallCollisions(e, state.corridors, state.bossRoomUnlocked);
+}
+
+function updateSwarm(state: GameState, e: Entity): void {
+  const player = state.player;
+  // Find nearest target
+  let target: Vec2 = player.pos;
+  let minD = dist(e.pos, player.pos);
+  for (const rival of state.enemies) {
+    if (rival === e || rival.isDead || !rival.rivalPersonality) continue;
+    const d = dist(e.pos, rival.pos);
+    if (d < minD) {
+      minD = d;
+      target = rival.pos;
+    }
+  }
+
+  if (e.swarmIsBursting) {
+    // Burst charge toward target
+    const dx = target.x - e.pos.x;
+    const dy = target.y - e.pos.y;
+    const dlen = Math.hypot(dx, dy) || 1;
+    e.vel.x += (dx / dlen) * 0.35;
+    e.vel.y += (dy / dlen) * 0.35;
+    e.swarmBurstDuration = (e.swarmBurstDuration || 0) - 1;
+    if ((e.swarmBurstDuration || 0) <= 0) {
+      e.swarmIsBursting = false;
+      e.swarmBurstTimer = 120 + Math.floor(Math.random() * 60);
+    }
+  } else {
+    // Orbit target in a ring: all swarm enemies evenly spaced around a shared angle
+    const orbitRadius = 90;
+    const allSwarm = state.enemies
+      .filter(
+        (s) =>
+          s.enemyType === "swarm" && !s.isDead && (s.respawnTimer ?? 0) <= 0,
+      )
+      .sort((a, b) => Number.parseInt(a.id) - Number.parseInt(b.id));
+    const count = Math.max(1, allSwarm.length);
+    const myIndex = allSwarm.indexOf(e);
+    const sharedAngle = state.tick * 0.022;
+    const myAngle = sharedAngle + (Math.PI * 2 * myIndex) / count;
+    const desiredX = target.x + Math.cos(myAngle) * orbitRadius;
+    const desiredY = target.y + Math.sin(myAngle) * orbitRadius;
+    const dx = desiredX - e.pos.x;
+    const dy = desiredY - e.pos.y;
+    const dlen = Math.hypot(dx, dy) || 1;
+    e.vel.x += (dx / dlen) * Math.min(1.8, dlen * 0.05);
+    e.vel.y += (dy / dlen) * Math.min(1.8, dlen * 0.05);
+
+    e.swarmBurstTimer = (e.swarmBurstTimer || 0) - 1;
+    if ((e.swarmBurstTimer || 0) <= 0) {
+      e.swarmIsBursting = true;
+      e.swarmBurstDuration = 30;
+    }
+  }
+
+  e.angle = Math.atan2(e.vel.y, e.vel.x);
+  if (state.dailyChallenge?.id === "speed_demon") {
+    e.vel.x *= 1.4;
+    e.vel.y *= 1.4;
+  }
+  e.vel.x *= 0.88;
+  e.vel.y *= 0.88;
+  capEnemyVel(e, 3.0); // prevent velocity spikes from causing teleport
+  const ROOM_MARGIN_X_LOCAL = 200;
+  const ROOM_MARGIN_Y_LOCAL = 200;
+  const ROOM_MAX_X = ROOM_MARGIN_X_LOCAL + ROOM_COLS * ROOM_W;
+  const ROOM_MAX_Y = ROOM_MARGIN_Y_LOCAL + ROOM_ROWS * ROOM_H;
+  e.pos.x = Math.max(
+    e.radius + ROOM_MARGIN_X_LOCAL,
+    Math.min(ROOM_MAX_X - e.radius, e.pos.x + e.vel.x),
+  );
+  e.pos.y = Math.max(
+    e.radius + ROOM_MARGIN_Y_LOCAL,
+    Math.min(ROOM_MAX_Y - e.radius, e.pos.y + e.vel.y),
+  );
+  applyWallCollisions(e, state.corridors, state.bossRoomUnlocked);
+}
+
+const SHOOT_COOLDOWN_BASE = 90; // 2.5s at 60fps
+const SHOOT_COOLDOWN_OVERCLOCK = 45; // 1.2s at 60fps
+const PROJECTILE_SPEED = 8.33; // 500px/s at 60fps
+const PROJECTILE_MAX_TRAVEL = 800;
+
+export function launchPetal(
+  state: GameState,
+  worldTargetX: number,
+  worldTargetY: number,
+): void {
+  const player = state.player;
+  if ((player.shootCooldown || 0) > 0) return;
+  if (player.parts.length === 0) {
+    // Fallback to gun mode
+    state.gunModeOverride = true;
+    shootProjectile(state, worldTargetX, worldTargetY);
+    state.gunModeOverride = false;
+    return;
+  }
+
+  // Pop the last (outermost) part from orbit
+  const ep = player.parts[player.parts.length - 1];
+  player.parts.splice(player.parts.length - 1, 1);
+
+  // Compute world position from orbit
+  const worldX = player.pos.x + Math.cos(ep.orbitAngle) * ep.orbitRadius;
+  const worldY = player.pos.y + Math.sin(ep.orbitAngle) * ep.orbitRadius;
+
+  const dx = worldTargetX - worldX;
+  const dy = worldTargetY - worldY;
+  const dlen = Math.hypot(dx, dy) || 1;
+
+  const launched: LaunchedPart = {
+    id: String(++idCounter),
+    pos: { x: worldX, y: worldY },
+    vel: { x: (dx / dlen) * 10, y: (dy / dlen) * 10 },
+    part: ep,
+    returnPhase: false,
+    age: 0,
+  };
+  state.launchedParts.push(launched);
+
+  const isOverclock =
+    state.activePowerUps.some((ap) => ap.type === "overclock") &&
+    (state.empPulseTimer || 0) <= 0;
+  const baseCooldown = isOverclock
+    ? SHOOT_COOLDOWN_OVERCLOCK
+    : SHOOT_COOLDOWN_BASE;
+  player.shootCooldown = baseCooldown;
+  player.shootCooldownMax = baseCooldown;
+  state.soundEvents.push("shoot");
+}
+
+export function updateLaunchedParts(state: GameState): void {
+  const player = state.player;
+
+  for (let i = state.launchedParts.length - 1; i >= 0; i--) {
+    const lp = state.launchedParts[i];
+    lp.age++;
+
+    if (!lp.returnPhase) {
+      // Move forward
+      lp.vel.x *= 0.98;
+      lp.vel.y *= 0.98;
+      lp.pos.x += lp.vel.x;
+      lp.pos.y += lp.vel.y;
+
+      // Check enemy collision
+      let hit = false;
+      for (const e of state.enemies) {
+        if (e.isDead || (e.respawnTimer || 0) > 0) continue;
+        if (
+          Math.hypot(lp.pos.x - e.pos.x, lp.pos.y - e.pos.y) <
+          e.radius + 12
+        ) {
+          const dmg = getEntityDamage(player) * 1.2 + 10;
+          applyDamage(state, e, player, dmg);
+          state.soundEvents.push("hit_light");
+          // Spawn impact particles
+          for (let p = 0; p < 6; p++) {
+            const pa = Math.random() * Math.PI * 2;
+            state.particles.push({
+              id: String(++idCounter),
+              pos: { x: lp.pos.x, y: lp.pos.y },
+              vel: { x: Math.cos(pa) * 3.5, y: Math.sin(pa) * 3.5 },
+              radius: 4,
+              color: lp.part.part.color || "#ffcc44",
+              life: 30,
+              maxLife: 30,
+            });
+          }
+          lp.returnPhase = true;
+          hit = true;
+          break;
+        }
+      }
+      if (hit) continue;
+
+      // Check if traveled 350px
+      const traveled = Math.hypot(
+        lp.pos.x - player.pos.x,
+        lp.pos.y - player.pos.y,
+      );
+      if (traveled > 350) {
+        lp.returnPhase = true;
+      }
+    } else {
+      // Return phase: spring back to player
+      const dx = player.pos.x - lp.pos.x;
+      const dy = player.pos.y - lp.pos.y;
+      const d = Math.hypot(dx, dy) || 1;
+      lp.vel.x += (dx / d) * 1.2;
+      lp.vel.y += (dy / d) * 1.2;
+      lp.vel.x *= 0.9;
+      lp.vel.y *= 0.9;
+      lp.pos.x += lp.vel.x;
+      lp.pos.y += lp.vel.y;
+
+      // Re-insert when close enough
+      if (d < 25) {
+        // Re-insert at ring=1 slot
+        lp.part.ring = 1;
+        lp.part.orbitRadius = 60;
+        lp.part.orbitAngle = Math.random() * Math.PI * 2;
+        player.parts.push(lp.part);
+        state.launchedParts.splice(i, 1);
+      }
+    }
+
+    // Safety: remove if age > 600
+    if (lp.age > 600) {
+      // Re-insert the part
+      lp.part.ring = 1;
+      lp.part.orbitRadius = 60;
+      lp.part.orbitAngle = Math.random() * Math.PI * 2;
+      player.parts.push(lp.part);
+      state.launchedParts.splice(i, 1);
+    }
+  }
+}
+
+export function shootProjectile(
+  state: GameState,
+  worldTargetX: number,
+  worldTargetY: number,
+): void {
+  const player = state.player;
+  const mode = state.shootMode || "single";
+  const isOverclock =
+    state.activePowerUps.some((ap) => ap.type === "overclock") &&
+    (state.empPulseTimer || 0) <= 0;
+  const baseCooldown = isOverclock
+    ? SHOOT_COOLDOWN_OVERCLOCK
+    : SHOOT_COOLDOWN_BASE;
+  const cooldownMax = mode === "precision" ? baseCooldown * 2 : baseCooldown;
+
+  if ((player.shootCooldown || 0) > 0) return;
+
+  const dx = worldTargetX - player.pos.x;
+  const dy = worldTargetY - player.pos.y;
+  const baseAngle = Math.atan2(dy, dx);
+  const baseDamage = getEntityDamage(player) * 1.5 + 15;
+
+  const spawnProjectile = (
+    angle: number,
+    dmgMult = 1.0,
+    radiusMult = 1.0,
+    rangeMult = 1.0,
+    homing = false,
+  ) => {
+    const nearestEnemy = homing
+      ? state.enemies
+          .filter((e) => !e.isDead && (e.respawnTimer || 0) <= 0)
+          .reduce<{ e: (typeof state.enemies)[0] | null; d: number }>(
+            (best, e) => {
+              const d = Math.hypot(
+                e.pos.x - player.pos.x,
+                e.pos.y - player.pos.y,
+              );
+              return d < 600 && d < best.d ? { e, d } : best;
+            },
+            { e: null, d: Number.POSITIVE_INFINITY },
+          ).e
+      : null;
+
+    state.projectiles.push({
+      id: String(++idCounter),
+      pos: { x: player.pos.x, y: player.pos.y },
+      vel: {
+        x: Math.cos(angle) * PROJECTILE_SPEED,
+        y: Math.sin(angle) * PROJECTILE_SPEED,
+      },
+      radius: 5 * radiusMult,
+      damage: baseDamage * dmgMult,
+      traveled: 0,
+      maxTravel: PROJECTILE_MAX_TRAVEL * rangeMult,
+      ownerId: player.id,
+      angle,
+      homing,
+      homingTarget: nearestEnemy?.id,
+    });
+  };
+
+  if (mode === "single") {
+    spawnProjectile(baseAngle);
+  } else if (mode === "spread") {
+    const spreadAngles = [-0.349, 0, 0.349]; // ±20 degrees
+    for (const offset of spreadAngles) {
+      spawnProjectile(baseAngle + offset);
+    }
+  } else if (mode === "burst") {
+    // Fire first shard immediately, queue 2 more
+    spawnProjectile(baseAngle);
+    state.burstQueue = 2;
+  } else if (mode === "homing") {
+    spawnProjectile(baseAngle, 1.0, 1.0, 1.0, true);
+  } else if (mode === "precision") {
+    spawnProjectile(baseAngle, 2.5, 0.5, 1.5);
+  }
+
+  player.shootCooldown = cooldownMax;
+  player.shootCooldownMax = cooldownMax;
+  state.soundEvents.push("shoot");
+}
+
+function updateSpiker(state: GameState, e: Entity): void {
+  const player = state.player;
+  const dx = player.pos.x - e.pos.x;
+  const dy = player.pos.y - e.pos.y;
+  const d = Math.hypot(dx, dy) || 1;
+  // Move slowly toward player
+  const spd = 0.6 * ((e.speedScale || 1) * (state.difficultyMult || 1));
+  e.vel.x += (dx / d) * spd * 0.08;
+  e.vel.y += (dy / d) * spd * 0.08;
+  const maxSpd = 1.8;
+  const vel = Math.hypot(e.vel.x, e.vel.y);
+  if (vel > maxSpd) {
+    e.vel.x = (e.vel.x / vel) * maxSpd;
+    e.vel.y = (e.vel.y / vel) * maxSpd;
+  }
+
+  // Burst timer: fire 8 shards every 120 frames
+  e.spikerBurstTimer = (e.spikerBurstTimer || 120) - 1;
+  if (e.spikerBurstTimer <= 0) {
+    e.spikerBurstTimer = 120;
+    for (let si = 0; si < 8; si++) {
+      const angle = (si / 8) * Math.PI * 2;
+      state.enemyProjectiles.push({
+        id: String(++idCounter),
+        pos: { x: e.pos.x, y: e.pos.y },
+        vel: { x: Math.cos(angle) * 4, y: Math.sin(angle) * 4 },
+        life: 80,
+        damage: 8,
+      });
+    }
+    state.soundEvents.push("hit_light");
+  }
+
+  e.pos.x += e.vel.x;
+  e.pos.y += e.vel.y;
+  e.vel.x *= 0.9;
+  e.vel.y *= 0.9;
+  e.angle = Math.atan2(e.vel.y, e.vel.x);
+}
+
+function updateEnemyProjectiles(state: GameState): void {
+  const player = state.player;
+  for (let i = state.enemyProjectiles.length - 1; i >= 0; i--) {
+    const ep = state.enemyProjectiles[i];
+    ep.pos.x += ep.vel.x;
+    ep.pos.y += ep.vel.y;
+    ep.life--;
+    if (ep.life <= 0) {
+      state.enemyProjectiles.splice(i, 1);
+      continue;
+    }
+    // Player collision
+    const invincible =
+      (player.spawnInvincTimer || 0) > 0 ||
+      (player.hitInvincibleTimer || 0) > 0;
+    if (!invincible) {
+      const ddx = player.pos.x - ep.pos.x;
+      const ddy = player.pos.y - ep.pos.y;
+      if (Math.hypot(ddx, ddy) < player.radius + 8) {
+        applyDamage(state, player, player, ep.damage);
+        state.enemyProjectiles.splice(i, 1);
+      }
+    }
+  }
+}
+
+function updateWaveRewardChest(state: GameState): void {
+  const chest = state.waveRewardChest;
+  if (!chest) return;
+  chest.life--;
+  if (chest.life <= 0) {
+    state.waveRewardChest = null;
+    return;
+  }
+  const player = state.player;
+  const dx = player.pos.x - chest.pos.x;
+  const dy = player.pos.y - chest.pos.y;
+  if (Math.hypot(dx, dy) < 40) {
+    // Collect: drop 3 parts
+    const chestRoom = state.rooms.find(
+      (r) =>
+        player.pos.x >= r.rect.x &&
+        player.pos.x < r.rect.x + r.rect.w &&
+        player.pos.y >= r.rect.y &&
+        player.pos.y < r.rect.y + r.rect.h,
+    );
+    const biome = chestRoom ? chestRoom.biome : "nebula";
+    for (let ci = 0; ci < 3; ci++) {
+      const ca = (ci / 3) * Math.PI * 2;
+      state.floatingParts.push({
+        id: String(++idCounter),
+        part: randomPartForBiome(biome),
+        pos: {
+          x: chest.pos.x + Math.cos(ca) * 30,
+          y: chest.pos.y + Math.sin(ca) * 30,
+        },
+        vel: { x: Math.cos(ca) * 1.5, y: Math.sin(ca) * 1.5 },
+        angle: 0,
+        bobOffset: 0,
+        respawnTimer: 0,
+      });
+    }
+    // Trigger rare upgrade offer if no pending upgrades
+    if (!state.levelUpPending) {
+      state.levelUpPending = true;
+      state.levelUpChoices = [
+        {
+          id: "speed",
+          name: "Overclocked Jets",
+          description: "+20% movement speed",
+          effect: "speed",
+          icon: "⚡",
+        },
+        {
+          id: "ironshell",
+          name: "Iron Shell",
+          description: "+40 max HP",
+          effect: "ironshell",
+          icon: "🛡",
+        },
+        {
+          id: "sharpedge",
+          name: "Sharp Edge",
+          description: "+15% damage",
+          effect: "sharpedge",
+          icon: "⚔",
+        },
+      ];
+    }
+    state.soundEvents.push("pickup_rare");
+    state.waveRewardChest = null;
+    addKillFeed(state, "💰 WAVE CHEST COLLECTED!");
+  }
+}
+
+function updateProjectiles(state: GameState): void {
+  // Tick down player shoot cooldown
+  if ((state.player.shootCooldown || 0) > 0) {
+    state.player.shootCooldown = (state.player.shootCooldown || 0) - 1;
+  }
+
+  // Burst queue: fire queued shards on 8-tick delays
+  if ((state.burstQueue || 0) > 0) {
+    const cooldown = state.player.shootCooldown || 0;
+    const cooldownMax = state.player.shootCooldownMax || 90;
+    const tickInCooldown = cooldownMax - cooldown;
+    if (tickInCooldown > 0 && tickInCooldown % 8 === 0) {
+      const angle = state.player.angle || 0;
+      const baseDamage = getEntityDamage(state.player) * 1.5 + 15;
+      state.projectiles.push({
+        id: String(++idCounter),
+        pos: { x: state.player.pos.x, y: state.player.pos.y },
+        vel: {
+          x: Math.cos(angle) * PROJECTILE_SPEED,
+          y: Math.sin(angle) * PROJECTILE_SPEED,
+        },
+        radius: 5,
+        damage: baseDamage,
+        traveled: 0,
+        maxTravel: PROJECTILE_MAX_TRAVEL,
+        ownerId: state.player.id,
+        angle,
+      });
+      state.soundEvents.push("shoot");
+      state.burstQueue = state.burstQueue - 1;
+    }
+  }
+
+  for (let i = state.projectiles.length - 1; i >= 0; i--) {
+    const proj = state.projectiles[i];
+
+    // Homing logic: rotate velocity toward target
+    if (proj.homing && proj.homingTarget) {
+      const target = state.enemies.find(
+        (e) =>
+          e.id === proj.homingTarget && !e.isDead && (e.respawnTimer || 0) <= 0,
+      );
+      if (target) {
+        const tdx = target.pos.x - proj.pos.x;
+        const tdy = target.pos.y - proj.pos.y;
+        const targetAngle = Math.atan2(tdy, tdx);
+        const currentAngle = Math.atan2(proj.vel.y, proj.vel.x);
+        let angleDiff = targetAngle - currentAngle;
+        // Normalize to [-PI, PI]
+        while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+        while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+        const maxTurn = 0.07; // ~4 degrees
+        const turn = Math.max(-maxTurn, Math.min(maxTurn, angleDiff));
+        const newAngle = currentAngle + turn;
+        const speed = Math.hypot(proj.vel.x, proj.vel.y);
+        proj.vel.x = Math.cos(newAngle) * speed;
+        proj.vel.y = Math.sin(newAngle) * speed;
+      }
+    }
+
+    proj.pos.x += proj.vel.x;
+    proj.pos.y += proj.vel.y;
+    proj.traveled += Math.hypot(proj.vel.x, proj.vel.y);
+    proj.angle += 0.2;
+
+    if (proj.traveled >= proj.maxTravel) {
+      state.projectiles.splice(i, 1);
+      continue;
+    }
+
+    let hit = false;
+    for (const e of state.enemies) {
+      if (e.isDead || (e.respawnTimer || 0) > 0) continue;
+      if (dist(proj.pos, e.pos) < e.radius + proj.radius) {
+        const projAttacker =
+          proj.ownerId === state.player.id
+            ? state.player
+            : state.enemies.find((en) => en.id === proj.ownerId) ||
+              state.player;
+        applyDamage(state, e, projAttacker, proj.damage);
+        state.soundEvents.push("hit_light");
+        state.projectiles.splice(i, 1);
+        hit = true;
+        break;
+      }
+    }
+    if (hit) continue;
+
+    // Check junk pile hits
+    for (let pileIdx = state.junkPiles.length - 1; pileIdx >= 0; pileIdx--) {
+      const pile = state.junkPiles[pileIdx];
+      if (dist(proj.pos, pile.pos) < proj.radius + pile.radius) {
+        pile.hp -= proj.damage;
+        pile.hitFlashTimer = 8;
+        state.projectiles.splice(i, 1);
+        hit = true;
+        if (pile.hp <= 0) {
+          const pileRoom = state.rooms.find((r) => r.id === pile.roomId);
+          const biome = pileRoom ? pileRoom.biome : "junk_belt";
+          const dropCount = 1 + Math.floor(Math.random() * 2);
+          for (let di = 0; di < dropCount; di++) {
+            const da = Math.random() * Math.PI * 2;
+            state.floatingParts.push({
+              id: uid(),
+              part: randomPartForBiome(biome),
+              pos: {
+                x: pile.pos.x + Math.cos(da) * 20,
+                y: pile.pos.y + Math.sin(da) * 20,
+              },
+              vel: { x: Math.cos(da) * 1.5, y: Math.sin(da) * 1.5 },
+              angle: 0,
+              bobOffset: Math.random() * Math.PI * 2,
+              respawnTimer: 0,
+            });
+          }
+          for (let pj = 0; pj < 7; pj++) {
+            const pa = Math.random() * Math.PI * 2;
+            state.particles.push({
+              id: uid(),
+              pos: { ...pile.pos },
+              vel: {
+                x: Math.cos(pa) * (1 + Math.random() * 3),
+                y: Math.sin(pa) * (1 + Math.random() * 3),
+              },
+              radius: 4 + Math.random() * 4,
+              color: Math.random() < 0.5 ? "#886644" : "#aaaaaa",
+              life: 35,
+              maxLife: 35,
+            });
+          }
+          state.score += 15;
+          state.soundEvents.push("pickup_common");
+          state.junkPiles.splice(pileIdx, 1);
+        }
+        break;
+      }
+    }
+    if (hit) continue;
+  }
+}
+
+function getNearestRival(state: GameState, self: Entity): Entity | null {
+  let nearest: Entity | null = null;
+  let nearestDist = Number.POSITIVE_INFINITY;
+  for (const e of state.enemies) {
+    if (
+      e === self ||
+      e.isDead ||
+      !e.rivalPersonality ||
+      (e.respawnTimer ?? 0) > 0
+    )
+      continue;
+    const d = dist(self.pos, e.pos);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearest = e;
+    }
+  }
+  return nearest;
+}
+
+function applyRivalBehavior(state: GameState, e: Entity, spd: number): void {
+  const player = state.player;
+  const p = e.rivalPersonality;
+  if (!p) return;
+
+  // Flee logic at low HP
+  if (e.hp < e.maxHp * 0.25 && !e.lowHpEmoteFired && e.hp > 0) {
+    e.lowHpEmoteFired = true;
+    e.fleeingPlayer = true;
+    e.fleeDuration = 120;
+    e.emoteBubble = {
+      text: rivalPhrase(RIVAL_FEAR, p),
+      life: 90,
+      maxLife: 90,
+    };
+  }
+  // Apply flee movement
+  if (e.fleeingPlayer) {
+    const fdx = e.pos.x - player.pos.x;
+    const fdy = e.pos.y - player.pos.y;
+    const flen = Math.hypot(fdx, fdy) || 1;
+    e.vel.x += (fdx / flen) * spd * 0.3;
+    e.vel.y += (fdy / flen) * spd * 0.3;
+    return;
+  }
+
+  if (p === "magnetic") {
+    // Hoard nearby floating parts
+    for (let fpi = state.floatingParts.length - 1; fpi >= 0; fpi--) {
+      const fp = state.floatingParts[fpi];
+      const d = dist(e.pos, fp.pos);
+      if (d < 200 && d > 5) {
+        fp.vel.x += ((e.pos.x - fp.pos.x) / d) * 0.375;
+        fp.vel.y += ((e.pos.y - fp.pos.y) / d) * 0.375;
+      }
+      // Absorb part when close enough
+      if (d < e.radius + 18 && e.parts.length < MAX_PARTS) {
+        equipPart(e, fp.part);
+        const absPos = { ...fp.pos };
+        state.floatingParts.splice(fpi, 1);
+        // Sprint 26: celebrate emote
+        if (e.rivalPersonality && Math.random() < 0.4) {
+          e.emoteBubble = {
+            text: rivalPhrase(RIVAL_CELEBRATE, e.rivalPersonality),
+            life: 90,
+            maxLife: 90,
+          };
+        }
+        // Spark particles
+        for (let si = 0; si < 4; si++) {
+          const sa = Math.random() * Math.PI * 2;
+          if (state.particles.length < 200) {
+            state.particles.push({
+              id: uid(),
+              pos: { ...absPos },
+              vel: { x: Math.cos(sa) * 2, y: Math.sin(sa) * 2 },
+              radius: 3,
+              color: "#ffdd44",
+              life: 25,
+              maxLife: 25,
+            });
+          }
+        }
+      }
+    }
+  } else if (p === "zippy") {
+    // Run from player when close
+    const d = dist(e.pos, player.pos);
+    if (d < 400 && player.hp > 30) {
+      const dx = e.pos.x - player.pos.x;
+      const dy = e.pos.y - player.pos.y;
+      const dlen = Math.hypot(dx, dy) || 1;
+      e.vel.x += (dx / dlen) * spd * 0.5;
+      e.vel.y += (dy / dlen) * spd * 0.5;
+    } else if (player.hp < 30) {
+      // Attack wounded player
+      const dx = player.pos.x - e.pos.x;
+      const dy = player.pos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy) || 1;
+      e.vel.x += (dx / dlen) * spd * 0.3125;
+      e.vel.y += (dy / dlen) * spd * 0.3125;
+    } else {
+      // Idle: seek nearby parts or slow wander
+      const nearPart = state.floatingParts.find(
+        (fp) => dist(e.pos, fp.pos) < 400,
+      );
+      if (nearPart) {
+        const pdx = nearPart.pos.x - e.pos.x;
+        const pdy = nearPart.pos.y - e.pos.y;
+        const plen = Math.hypot(pdx, pdy) || 1;
+        e.vel.x += (pdx / plen) * 0.08;
+        e.vel.y += (pdy / plen) * 0.08;
+      } else {
+        const wanderAngle =
+          (state.tick * 0.02 + e.id.charCodeAt(0)) % (Math.PI * 2);
+        e.vel.x += Math.cos(wanderAngle) * 0.03;
+        e.vel.y += Math.sin(wanderAngle) * 0.03;
+      }
+    }
+  } else if (p === "tanky") {
+    // Charge at player, or nearest rival if player is far
+    const tankyPlayerDist = dist(e.pos, player.pos);
+    if (tankyPlayerDist > 800) {
+      const rival = getNearestRival(state, e);
+      if (rival) {
+        const rdx = rival.pos.x - e.pos.x;
+        const rdy = rival.pos.y - e.pos.y;
+        const rd = Math.hypot(rdx, rdy) || 1;
+        e.vel.x += (rdx / rd) * spd * 0.275;
+        e.vel.y += (rdy / rd) * spd * 0.275;
+        e.angle = Math.atan2(rdy, rdx);
+      }
+    } else {
+      const dx = player.pos.x - e.pos.x;
+      const dy = player.pos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy) || 1;
+      e.vel.x += (dx / dlen) * spd * 0.275;
+      e.vel.y += (dy / dlen) * spd * 0.275;
+      e.angle = Math.atan2(dy, dx);
+    }
+  } else if (p === "smallhunter") {
+    // Hunt weakest entity including player
+    let weakest: Entity | null = null;
+    let lowestHp = Number.POSITIVE_INFINITY;
+    const huntCandidates: Entity[] = [...state.enemies, player];
+    for (const other of huntCandidates) {
+      if (other.id === e.id || other.isDead || (other.respawnTimer || 0) > 0)
+        continue;
+      if (other.hp < lowestHp) {
+        lowestHp = other.hp;
+        weakest = other;
+      }
+    }
+    if (weakest && dist(e.pos, weakest.pos) < 600) {
+      const dx = weakest.pos.x - e.pos.x;
+      const dy = weakest.pos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy) || 1;
+      e.vel.x += (dx / dlen) * spd * 0.15;
+      e.vel.y += (dy / dlen) * spd * 0.15;
+    }
+  } else if (p === "jammer") {
+    // STATIC jammer AI
+    e.jammerCooldown = (e.jammerCooldown || 0) - 1;
+    if ((e.jammerCooldown || 0) <= 0) {
+      // EMP shockwave: push all entities and parts within 250px
+      e.jammerPulseActive = true;
+      e.jammerSprintTimer = 60;
+      const pulseRadius = 250;
+      const pushForce = 3.0;
+      const pushTargets: Array<{
+        pos: { x: number; y: number };
+        vel: { x: number; y: number };
+      }> = [
+        player,
+        ...state.enemies.filter(
+          (en) => en !== e && !en.isDead && (en.respawnTimer || 0) <= 0,
+        ),
+        ...state.floatingParts,
+      ];
+      for (const target of pushTargets) {
+        const dx = target.pos.x - e.pos.x;
+        const dy = target.pos.y - e.pos.y;
+        const d = Math.hypot(dx, dy);
+        if (d < pulseRadius && d > 0.1) {
+          target.vel.x += (dx / d) * pushForce * (1 - d / pulseRadius);
+          target.vel.y += (dy / d) * pushForce * (1 - d / pulseRadius);
+        }
+      }
+      // Cap velocity of all entities pushed by the jammer pulse
+      for (const target of pushTargets) {
+        capEnemyVel(target as Entity, 5.0);
+        // Post-impulse position clamp for enemies
+        if (
+          (target as Entity).isEnemy !== undefined &&
+          !(target as Entity).isPlayer
+        ) {
+          const te = target as Entity;
+          const teRoom = state.rooms.find(
+            (r) =>
+              te.pos.x >= r.rect.x &&
+              te.pos.x < r.rect.x + r.rect.w &&
+              te.pos.y >= r.rect.y &&
+              te.pos.y < r.rect.y + r.rect.h,
+          );
+          if (teRoom) {
+            te.pos.x = clamp(
+              te.pos.x,
+              teRoom.rect.x + te.radius + 10,
+              teRoom.rect.x + teRoom.rect.w - te.radius - 10,
+            );
+            te.pos.y = clamp(
+              te.pos.y,
+              teRoom.rect.y + te.radius + 10,
+              teRoom.rect.y + teRoom.rect.h - te.radius - 10,
+            );
+          } else {
+            te.pos.x = clamp(te.pos.x, 200, 5400);
+            te.pos.y = clamp(te.pos.y, 200, 4500);
+          }
+        }
+      }
+      e.jammerCooldown = 280 + Math.floor(Math.random() * 100);
+      state.soundEvents.push("jammer_pulse");
+      triggerScreenShake(state, 6, 10);
+    } else {
+      e.jammerPulseActive = false;
+    }
+    // Sprint toward nearest floating part after a pulse, then drift toward parts
+    if ((e.jammerSprintTimer || 0) > 0) {
+      e.jammerSprintTimer = (e.jammerSprintTimer || 0) - 1;
+      let nearest: (typeof state.floatingParts)[0] | null = null;
+      let nearestD = Number.POSITIVE_INFINITY;
+      for (const fp of state.floatingParts) {
+        const d = dist(e.pos, fp.pos);
+        if (d < nearestD) {
+          nearestD = d;
+          nearest = fp;
+        }
+      }
+      if (nearest) {
+        const dx = nearest.pos.x - e.pos.x;
+        const dy = nearest.pos.y - e.pos.y;
+        const dlen = Math.hypot(dx, dy) || 1;
+        e.vel.x += (dx / dlen) * spd * 0.35;
+        e.vel.y += (dy / dlen) * spd * 0.35;
+      }
+    } else {
+      // Drift toward nearest part gently, avoid player slightly
+      let nearestPart: (typeof state.floatingParts)[0] | null = null;
+      let nearestPartD = 500;
+      for (const fp of state.floatingParts) {
+        const d = dist(e.pos, fp.pos);
+        if (d < nearestPartD) {
+          nearestPartD = d;
+          nearestPart = fp;
+        }
+      }
+      if (nearestPart) {
+        const dx = nearestPart.pos.x - e.pos.x;
+        const dy = nearestPart.pos.y - e.pos.y;
+        const dlen = Math.hypot(dx, dy) || 1;
+        e.vel.x += (dx / dlen) * spd * 0.08;
+        e.vel.y += (dy / dlen) * spd * 0.08;
+      }
+      // Avoid player slightly
+      const playerDist = dist(e.pos, player.pos);
+      if (playerDist < 300) {
+        const dx = e.pos.x - player.pos.x;
+        const dy = e.pos.y - player.pos.y;
+        const dlen = Math.hypot(dx, dy) || 1;
+        e.vel.x += (dx / dlen) * spd * 0.1;
+        e.vel.y += (dy / dlen) * spd * 0.1;
+      }
+    }
+  } else if (p === "aggressive") {
+    // Always aggressively target player, but fight nearby rivals when player is far
+    const playerDist = dist(e.pos, player.pos);
+    if (playerDist > 600) {
+      const rival = getNearestRival(state, e);
+      if (rival) {
+        const rdx = rival.pos.x - e.pos.x;
+        const rdy = rival.pos.y - e.pos.y;
+        const rd = Math.sqrt(rdx * rdx + rdy * rdy);
+        if (rd > 0) {
+          e.vel.x += (rdx / rd) * spd * 0.7;
+          e.vel.y += (rdy / rd) * spd * 0.7;
+        }
+      }
+    } else {
+      const dx = player.pos.x - e.pos.x;
+      const dy = player.pos.y - e.pos.y;
+      const dlen = Math.hypot(dx, dy) || 1;
+      e.vel.x += (dx / dlen) * spd * 0.25;
+      e.vel.y += (dy / dlen) * spd * 0.25;
+      e.angle = Math.atan2(dy, dx);
+    }
+  }
+
+  // Passive part pickup for non-magnetic rivals
+  if (p !== "magnetic") {
+    for (let fpi = state.floatingParts.length - 1; fpi >= 0; fpi--) {
+      const fp = state.floatingParts[fpi];
+      if (dist(e.pos, fp.pos) < e.radius + 20 && e.parts.length < MAX_PARTS) {
+        equipPart(e, fp.part);
+        state.floatingParts.splice(fpi, 1);
+        // Sprint 26: celebrate emote
+        if (p && Math.random() < 0.3) {
+          e.emoteBubble = {
+            text: rivalPhrase(RIVAL_CELEBRATE, p),
+            life: 90,
+            maxLife: 90,
+          };
+        }
+        break;
+      }
+    }
+    // Active part-seeking: drift toward nearest part within 300px in same room
+    if (e.parts.length < MAX_PARTS) {
+      let nearestPart: FloatingPart | null = null;
+      let nearestDist = 300;
+      for (const fp of state.floatingParts) {
+        const fpd = dist(e.pos, fp.pos);
+        if (fpd < nearestDist) {
+          nearestDist = fpd;
+          nearestPart = fp;
+        }
+      }
+      if (nearestPart) {
+        const fpdx = nearestPart.pos.x - e.pos.x;
+        const fpdy = nearestPart.pos.y - e.pos.y;
+        const fplen = Math.hypot(fpdx, fpdy) || 1;
+        e.vel.x += (fpdx / fplen) * 0.12;
+        e.vel.y += (fpdy / fplen) * 0.12;
+      }
+    }
+  }
+}

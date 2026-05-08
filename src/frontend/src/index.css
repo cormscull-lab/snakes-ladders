@@ -1,0 +1,326 @@
+@import url("https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap");
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/assets/fonts/SpaceGrotesk.woff2") format("woff2");
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "General Sans";
+  src: url("/assets/fonts/GeneralSans.woff2") format("woff2");
+  font-display: swap;
+}
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+:root {
+  --space-black: #0a0a1a;
+  --deep-void: #1a1a3e;
+  --nanobot-purple: #6c63ff;
+  --signal-cyan: #63e0ff;
+  --warning-yellow: #ffcc44;
+  --error-pink: #ff6b9d;
+  --ok-green: #7fff7f;
+  --danger-coral: #ff6644;
+
+  --background: 0.12 0.02 270;
+  --foreground: 0.94 0.02 200;
+  --card: 0.17 0.04 260;
+  --card-foreground: 0.94 0.02 200;
+  --popover: 0.13 0.04 260;
+  --popover-foreground: 0.94 0.02 200;
+  --primary: 0.62 0.22 270;
+  --primary-foreground: 0.1 0.01 270;
+  --secondary: 0.22 0.04 260;
+  --secondary-foreground: 0.85 0.02 200;
+  --muted: 0.18 0.03 260;
+  --muted-foreground: 0.55 0.04 240;
+  --accent: 0.82 0.15 200;
+  --accent-foreground: 0.12 0.04 260;
+  --destructive: 0.6 0.2 340;
+  --destructive-foreground: 0.98 0.01 0;
+  --border: 0.35 0.08 260;
+  --input: 0.18 0.03 260;
+  --ring: 0.62 0.22 270;
+  --radius: 0.5rem;
+
+  --font-display: "Orbitron", sans-serif;
+  --font-body: "Share Tech Mono", monospace;
+  --font-mono: "Share Tech Mono", monospace;
+
+  --board-bg: #2a2420;
+  --board-light-square: #d4a574;
+  --board-dark-square: #8b7355;
+  --snake-color: #d4554d;
+  --ladder-color: #4d9d6f;
+  --pawn-glow: #ffd700;
+
+  --transition-smooth: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+:root.theme-neon {
+  --board-bg: #0d0d1a;
+  --board-light-square: #1a1a2e;
+  --board-dark-square: #16213e;
+  --snake-color: #ff006e;
+  --ladder-color: #00f5ff;
+  --pawn-glow: #00f5ff;
+}
+
+:root.theme-forest {
+  --board-bg: #1a3a2a;
+  --board-light-square: #4a7c59;
+  --board-dark-square: #2d5a3d;
+  --snake-color: #c1121f;
+  --ladder-color: #7cb342;
+  --pawn-glow: #9ccc65;
+}
+
+:root.theme-space {
+  --board-bg: #0a0e27;
+  --board-light-square: #1a1a4d;
+  --board-dark-square: #0d0d2b;
+  --snake-color: #b800ff;
+  --ladder-color: #00d9ff;
+  --pawn-glow: #ff00ff;
+}
+
+:root.theme-premium {
+  --board-bg: #1a1200;
+  --board-light-square: #3d2a00;
+  --board-dark-square: #2a1d00;
+  --snake-color: #ff4500;
+  --ladder-color: #ffd700;
+  --pawn-glow: #ffd700;
+}
+
+:root.theme-premium {
+  --board-bg: #1a1000;
+  --board-light-square: #c8860a;
+  --board-dark-square: #7a4f00;
+  --snake-color: #ff8800;
+  --ladder-color: #ffd700;
+  --pawn-glow: #ffd700;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  min-height: 100%;
+  background: #0a0a1a;
+  font-family: var(--font-body);
+  color: #63e0ff;
+}
+
+button {
+  font-family: var(--font-body);
+  transition: var(--transition-smooth);
+}
+
+input {
+  font-family: var(--font-body);
+}
+
+@layer utilities {
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-body {
+    font-family: var(--font-body);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  .transition-smooth {
+    transition: var(--transition-smooth);
+  }
+
+  .glow-cyan {
+    box-shadow: 0 0 20px rgba(99, 224, 255, 0.5);
+  }
+
+  .glow-purple {
+    box-shadow: 0 0 20px rgba(108, 99, 255, 0.5);
+  }
+
+  .glow-neon {
+    box-shadow: 0 0 30px rgba(99, 224, 255, 0.6), inset 0 0 20px
+      rgba(99, 224, 255, 0.1);
+  }
+
+  .float-pawn {
+    animation: float-pawn 2s ease-in-out infinite;
+  }
+
+  .shake {
+    animation: shake 0.4s ease-in-out;
+  }
+
+  .bounce-in {
+    animation: bounce-in 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+  }
+
+  .neon-flicker {
+    animation: neon-flicker 4s ease-in-out infinite;
+  }
+
+  .text-glow-cyan {
+    text-shadow: 0 0 10px rgba(99, 224, 255, 0.8), 0 0 20px
+      rgba(99, 224, 255, 0.4);
+  }
+
+  .text-glow-purple {
+    text-shadow: 0 0 10px rgba(108, 99, 255, 0.8), 0 0 20px
+      rgba(108, 99, 255, 0.4);
+  }
+
+  .border-glow-cyan {
+    border-color: rgba(99, 224, 255, 0.6);
+    box-shadow: 0 0 15px rgba(99, 224, 255, 0.3), inset 0 0 10px
+      rgba(99, 224, 255, 0.05);
+  }
+
+  .board-cell-hover:hover {
+    filter: brightness(1.3);
+    transform: translateY(-2px);
+    transition: all 0.15s ease;
+  }
+
+  .spin-dice {
+    animation: spin-dice 0.6s cubic-bezier(0.68, -0.55, 0.265, 1.55);
+  }
+
+  @keyframes spin-dice {
+    0% {
+      transform: rotateX(0) rotateY(0) rotateZ(0);
+    }
+    100% {
+      transform: rotateX(720deg) rotateY(720deg) rotateZ(360deg);
+    }
+  }
+
+  .slide-in {
+    animation: slide-in 0.4s ease-out;
+  }
+
+  @keyframes slide-in {
+    from {
+      opacity: 0;
+      transform: translateY(20px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  .pulse-glow {
+    animation: pulse-glow 2s ease-in-out infinite;
+  }
+
+  @keyframes pulse-glow {
+    0%,
+    100% {
+      box-shadow: 0 0 20px rgba(99, 224, 255, 0.3);
+    }
+    50% {
+      box-shadow: 0 0 40px rgba(99, 224, 255, 0.6);
+    }
+  }
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #0a0a1a;
+}
+::-webkit-scrollbar-thumb {
+  background: #6c63ff;
+  border-radius: 4px;
+  border: 2px solid #0a0a1a;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #63e0ff;
+}
+
+@keyframes float-pawn {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-4px);
+  }
+  40% {
+    transform: translateX(4px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(3px);
+  }
+}
+
+@keyframes bounce-in {
+  0% {
+    transform: scale(0.5);
+    opacity: 0;
+  }
+  60% {
+    transform: scale(1.15);
+    opacity: 1;
+  }
+  80% {
+    transform: scale(0.95);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes neon-flicker {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  92% {
+    opacity: 1;
+  }
+  93% {
+    opacity: 0.5;
+  }
+  94% {
+    opacity: 1;
+  }
+  97% {
+    opacity: 0.7;
+  }
+  98% {
+    opacity: 1;
+  }
+}

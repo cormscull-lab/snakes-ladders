@@ -1,0 +1,27 @@
+{
+  "overview": "A modern isometric Snakes & Ladders game with AI opponents, online multiplayer, daily challenges, unlockable themes, and a full monetisation system including coin packs, premium theme unlocks, and a monthly subscription.",
+  "features": [
+    "Isometric 3D-style game board",
+    "Four AI difficulty levels with progressive unlocks",
+    "Online multiplayer with invite codes and matchmaking",
+    "Daily challenge with shared leaderboard",
+    "Coin-based theme shop (Classic, Neon, Forest, Space)",
+    "Coin packs purchasable with real money (3 tiers)",
+    "Monthly subscription with exclusive Premium theme and daily coin bonuses",
+    "Dedicated Shop screen with Coin Packs and Subscription tabs",
+    "User profile showing subscription status and coin balance",
+    "Stats and all-time leaderboard"
+  ],
+  "category": "games",
+  "tags": [
+    "snakes-and-ladders",
+    "board-game",
+    "multiplayer",
+    "daily-challenge",
+    "monetisation",
+    "subscription",
+    "in-app-purchases",
+    "themes"
+  ],
+  "last_updated": "2026-05-05T09:26:41.034Z"
+}

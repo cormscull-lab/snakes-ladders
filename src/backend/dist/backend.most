@@ -1,0 +1,104 @@
+// Version: 1.0.0
+type CoinPackId__218458520 = {#large; #medium; #small};
+type DailyResult__532060212 =
+  {
+    coinsCollected : Nat;
+    date : Text;
+    moves : Nat;
+    playerName : Text;
+    submittedAt : Int
+  };
+type Data__791452850<K, V> =
+  {var count : Nat__490723111; kvs : [var ?(K, V)]};
+type GameRoom__842091237 =
+  {
+    var coinSquares : [Nat];
+    createdAt : Int;
+    var currentTurn : Turn__561071341;
+    var player1 : ?PlayerState__747145325;
+    var player2 : ?PlayerState__747145325;
+    roomId : Text;
+    var status : RoomStatus__29689770;
+    var winner : ?Text
+  };
+type Internal__8484328<K, V> =
+  {children : [var ?Node__46230540<K, V>]; data : Data__791452850<K, V>};
+type LeaderboardEntry__684075585 =
+  {difficulty : Text; playerName : Text; score : Nat; timestamp : Int};
+type Leaf__809889148<K, V> = {data : Data__791452850<K, V>};
+type MatchmakingEntry__862924230 =
+  {
+    enqueuedAt : Int;
+    var matchedRoomId : ?Text;
+    playerId : Text;
+    playerName : Text
+  };
+type Nat__490723111 = Nat__920180692;
+type Nat__920180692 = Nat;
+type Node__46230540<K, V> =
+  {#internal : Internal__8484328<K, V>; #leaf : Leaf__809889148<K, V>};
+type PlayerState__747145325 =
+  {var coins : Nat; playerId : Text; playerName : Text; var position : Nat};
+type PurchaseRecord__218597791 =
+  {
+    amount : Nat;
+    coinPackId : CoinPackId__218458520;
+    timestamp : Int;
+    userId : Principal
+  };
+type RoomStatus__29689770 = {#active; #finished; #waiting};
+type StripeConfiguration__87721349 =
+  {allowedCountries : [Text]; secretKey : Text};
+type SubscriptionRecord__777038897 =
+  {
+    expiresAt : Int;
+    startedAt : Int;
+    status : SubscriptionStatus__206855857;
+    trialUsed : Bool;
+    userId : Principal
+  };
+type SubscriptionStatus__206855857 = {#active; #expired; #none};
+type Turn__561071341 = {#player1; #player2};
+type UserMonetizationProfile__919585655 =
+  {
+    lastDailyCoinClaim : Int;
+    purchaseHistory : [PurchaseRecord__218597791];
+    subscriptionRecord : SubscriptionRecord__777038897;
+    userId : Principal
+  };
+actor {
+  stable dailyResults :
+    {
+      var blockIndex : Nat__490723111;
+      var blocks : [var [var ?DailyResult__532060212]];
+      var elementIndex : Nat__490723111
+    };
+  stable entries :
+    {
+      var blockIndex : Nat__490723111;
+      var blocks : [var [var ?LeaderboardEntry__684075585]];
+      var elementIndex : Nat__490723111
+    };
+  stable matchmakingQueue :
+    {
+      var blockIndex : Nat__490723111;
+      var blocks : [var [var ?MatchmakingEntry__862924230]];
+      var elementIndex : Nat__490723111
+    };
+  stable monetizationProfiles :
+    {
+      var root : Node__46230540<Principal, UserMonetizationProfile__919585655>;
+      var size : Nat__490723111
+    };
+  stable rooms :
+    {
+      var root : Node__46230540<Text, GameRoom__842091237>;
+      var size : Nat__490723111
+    };
+  stable stripeConfigHolder :
+    {
+      var blockIndex : Nat__490723111;
+      var blocks : [var [var ?StripeConfiguration__87721349]];
+      var elementIndex : Nat__490723111
+    }
+};
